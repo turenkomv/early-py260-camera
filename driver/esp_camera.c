@@ -20,6 +20,7 @@
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "sensor.h"
@@ -93,12 +94,80 @@ static const char *TAG = "camera";
 typedef struct {
     sensor_t sensor;
     camera_fb_t fb;
+    framesize_t capture_framesize;
+#if CONFIG_MEGA_CCM_SUPPORT
+    bool py260_high_quality_configured;
+#if CONFIG_CAMERA_PY260_SLOW_CAPTURE
+    bool py260_slow_capture;
+#endif
+#endif
 } camera_state_t;
 
+typedef struct {
+    camera_status_t status;
+    uint8_t pixformat;
+} camera_nvs_profile_t;
+
+static const char *CAMERA_PROFILE_NVS_KEY = "profile_v3";
 static const char *CAMERA_SENSOR_NVS_KEY = "sensor";
 static const char *CAMERA_PIXFORMAT_NVS_KEY = "pixformat";
 static camera_state_t *s_state = NULL;
 static camera_config_t s_saved_config;
+
+#if CONFIG_MEGA_CCM_SUPPORT
+int esp32_camera_mega_ccm_change_mode(sensor_t *sensor, framesize_t size, bool configure_jpeg)
+{
+    framesize_t previous = sensor->status.framesize;
+#if CONFIG_CAMERA_PY260_SLOW_CAPTURE
+    // A readback at 5 MHz can succeed while VSYNC stops. Use the startup
+    // clock for mode changes only if this driver lowered XCLK after init.
+    bool slow = s_state->py260_slow_capture;
+    if (slow && xclk_timer_conf(s_saved_config.ledc_timer, s_saved_config.xclk_freq_hz) != ESP_OK) {
+        return -1;
+    }
+#endif
+    int ret = esp32_camera_mega_ccm_apply_mode(sensor, size, configure_jpeg);
+    // A write can succeed even when its readback times out. Give rollback
+    // its own deadline and propagate the original error even if it succeeds.
+    bool confirmed = ret == 0 ||
+                     esp32_camera_mega_ccm_apply_mode(sensor, previous, configure_jpeg) == 0;
+#if CONFIG_CAMERA_PY260_SLOW_CAPTURE
+    if (slow) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        if (xclk_timer_conf(s_saved_config.ledc_timer, sensor->xclk_freq_hz) != ESP_OK) {
+            confirmed = false;
+            ret = -1;
+        }
+    }
+#endif
+    cam_set_mode_confirmed(confirmed);
+    if (!confirmed) {
+        ESP_LOGE(TAG, "Cannot confirm sensor mode, capture paused until reconfiguration");
+    }
+    return ret;
+}
+
+static size_t py260_high_quality_min_buffer_size(framesize_t size)
+{
+    size_t pixels = (size_t)resolution[size].width * resolution[size].height;
+    return pixels * 2 / 3;
+}
+
+bool esp32_camera_mega_ccm_fits_capture(framesize_t size, int quality)
+{
+    // A larger mode may require different DMA settings and XCLK.
+    if (!s_state || (unsigned)size >= FRAMESIZE_INVALID || quality < 0 || quality > 63 ||
+        py260_high_quality_min_buffer_size(size) >
+        py260_high_quality_min_buffer_size(s_state->capture_framesize)) {
+        return false;
+    }
+
+    // A caller can opt into a smaller configured buffer by initializing at high quality.
+    return esp32_camera_mega_ccm_quality_mode(quality) != 0 ||
+           s_state->py260_high_quality_configured ||
+           cam_get_fb_size() >= py260_high_quality_min_buffer_size(size);
+}
+#endif
 
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S31
 // LCD_CAM generates XCLK in ll_cam_set_pin()/ll_cam_config(), so there is no
@@ -258,7 +327,12 @@ static esp_err_t camera_probe(const camera_config_t *config, camera_model_t *out
         sensor_id_t *id = &s_state->sensor.id;
 
         for (size_t i = 0; i < sizeof(g_sensors) / sizeof(sensor_func_t); i++) {
-            if (g_sensors[i].detect(slv_addr, id)) {
+            int detected = g_sensors[i].detect(slv_addr, id);
+            if (detected < 0) {
+                ret = ESP_FAIL;
+                goto err;
+            }
+            if (detected > 0) {
                 ESP_LOGI(TAG, "Camera PID=0x%02x VER=0x%02x MIDL=0x%02x MIDH=0x%02x",
                     id->PID, id->VER, id->MIDH, id->MIDL);
                 camera_sensor_info_t *info = esp_camera_sensor_get_info(id);
@@ -289,22 +363,20 @@ err :
     return ret;
 }
 
-#if CONFIG_CAMERA_CONVERTER_ENABLED
-static pixformat_t get_output_data_format(camera_conv_mode_t conv_mode)
+static pixformat_t camera_frame_format(pixformat_t sensor_format)
 {
-    pixformat_t format = PIXFORMAT_RGB565;
-    switch (conv_mode) {
+#if CONFIG_CAMERA_CONVERTER_ENABLED
+    switch (s_saved_config.conv_mode) {
     case YUV422_TO_YUV420:
-        format = PIXFORMAT_YUV420;
+        return PIXFORMAT_YUV420;
+    case CONV_DISABLE:
         break;
-    case YUV422_TO_RGB565: // default format is RGB565
     default:
-        break;
+        return PIXFORMAT_RGB565;
     }
-    ESP_LOGD(TAG, "Convert to %d format enabled", format);
-    return format;
-}
 #endif
+    return sensor_format;
+}
 
 esp_err_t esp_camera_init(const camera_config_t *config)
 {
@@ -337,7 +409,61 @@ esp_err_t esp_camera_init(const camera_config_t *config)
         frame_size = camera_sensor[camera_model].max_size;
     }
 
-    err = cam_config(config, frame_size, s_state->sensor.id.PID);
+    bool format_first = false;
+#if CONFIG_MEGA_CCM_SUPPORT
+    // The PY260 has a native 2592x1944 mode but no 2560x1920 mode.
+    // Select it before sizing the capture buffers and programming the sensor.
+    if (camera_model == CAMERA_MEGA_CCM && frame_size == FRAMESIZE_QSXGA) {
+        ESP_LOGI(TAG, "Using native PY260 resolution 2592x1944 for 2560x1920");
+        frame_size = FRAMESIZE_5MP;
+    }
+    format_first = camera_model == CAMERA_MEGA_CCM &&
+                   s_state->sensor.id.VER == MEGA_CCM_EARLY_REVISION &&
+                   pix_format == PIXFORMAT_JPEG;
+#endif
+
+    camera_config_t capture_config = *config;
+    size_t min_jpeg_buffer_size = 0;
+    size_t py260_jpeg_threshold = 0;
+#if CONFIG_IDF_TARGET_ESP32S3 && CONFIG_MEGA_CCM_SUPPORT
+    if (format_first && frame_size == FRAMESIZE_5MP && config->fb_location == CAMERA_FB_IN_PSRAM) {
+        py260_jpeg_threshold = py260_high_quality_min_buffer_size(frame_size);
+    }
+#endif
+#if CONFIG_MEGA_CCM_SUPPORT && CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE_AUTO
+    if (format_first && esp32_camera_mega_ccm_quality_mode(config->jpeg_quality) == 0 && config->jpeg_buffer_size == 0) {
+        // The early PY260's highest quality can exceed the generic one-byte-per-five-pixels estimate.
+        min_jpeg_buffer_size = py260_high_quality_min_buffer_size(frame_size);
+        capture_config.jpeg_buffer_size = min_jpeg_buffer_size;
+        if (config->fb_location == CAMERA_FB_IN_PSRAM && config->fb_count > 0) {
+            size_t pixels = (size_t)resolution[frame_size].width * resolution[frame_size].height;
+            uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+            size_t available = heap_caps_get_free_size(caps);
+            size_t largest = heap_caps_get_largest_free_block(caps);
+            // Leave room for heap overhead, DMA alignment and other PSRAM allocations.
+            size_t per_frame = (available - available / 8) / config->fb_count;
+            size_t contiguous = largest - largest / 8;
+            if (per_frame > contiguous) {
+                per_frame = contiguous;
+            }
+            if (per_frame < min_jpeg_buffer_size) {
+                ESP_LOGE(TAG, "PY260 high JPEG quality requires at least %zu bytes per frame",
+                         min_jpeg_buffer_size);
+                err = ESP_ERR_NO_MEM;
+                goto fail;
+            }
+            capture_config.jpeg_buffer_size = per_frame < pixels ? per_frame : pixels;
+        }
+    }
+#endif
+#if CONFIG_MEGA_CCM_SUPPORT
+    if (format_first && esp32_camera_mega_ccm_quality_mode(config->jpeg_quality) == 0) {
+        // cam_config uses zero to recognize the large PY260 JPEG path.
+        capture_config.jpeg_quality = 0;
+    }
+#endif
+    err = cam_config(&capture_config, frame_size, s_state->sensor.id.PID,
+                     min_jpeg_buffer_size, py260_jpeg_threshold);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Camera config failed with error 0x%x", err);
         goto fail;
@@ -345,20 +471,30 @@ esp_err_t esp_camera_init(const camera_config_t *config)
 
     s_state->sensor.status.framesize = frame_size;
     s_state->sensor.pixformat = pix_format;
-
-    ESP_LOGD(TAG, "Setting frame size to %dx%d", resolution[frame_size].width, resolution[frame_size].height);
-    if (s_state->sensor.set_framesize(&s_state->sensor, frame_size) != 0) {
-        ESP_LOGE(TAG, "Failed to set frame size");
-        err = ESP_ERR_CAMERA_FAILED_TO_SET_FRAME_SIZE;
-        goto fail;
-    }
-    s_state->sensor.set_pixformat(&s_state->sensor, pix_format);
-#if CONFIG_CAMERA_CONVERTER_ENABLED
-    if(config->conv_mode) {
-        s_state->sensor.pixformat = get_output_data_format(config->conv_mode); // If conversion enabled, change the out data format by conversion mode
-    }
+    s_state->capture_framesize = frame_size;
+#if CONFIG_MEGA_CCM_SUPPORT
+    s_state->py260_high_quality_configured = format_first &&
+        esp32_camera_mega_ccm_quality_mode(config->jpeg_quality) == 0;
 #endif
 
+    ESP_LOGD(TAG, "Setting frame size to %dx%d", resolution[frame_size].width, resolution[frame_size].height);
+#if CONFIG_MEGA_CCM_SUPPORT
+    if (format_first) {
+        if (esp32_camera_mega_ccm_configure_early_jpeg(&s_state->sensor, frame_size) != 0) {
+            ESP_LOGE(TAG, "Failed to configure early PY260 JPEG mode");
+            err = ESP_FAIL;
+            goto fail;
+        }
+    } else
+#endif
+    {
+        if (s_state->sensor.set_framesize(&s_state->sensor, frame_size) != 0) {
+            ESP_LOGE(TAG, "Failed to set frame size");
+            err = ESP_ERR_CAMERA_FAILED_TO_SET_FRAME_SIZE;
+            goto fail;
+        }
+        s_state->sensor.set_pixformat(&s_state->sensor, pix_format);
+    }
     if (s_state->sensor.id.PID == OV2640_PID) {
         s_state->sensor.set_gainceiling(&s_state->sensor, GAINCEILING_2X);
         s_state->sensor.set_bpc(&s_state->sensor, false);
@@ -367,10 +503,28 @@ esp_err_t esp_camera_init(const camera_config_t *config)
     }
 
     if (pix_format == PIXFORMAT_JPEG) {
-        s_state->sensor.set_quality(&s_state->sensor, config->jpeg_quality);
+        if (s_state->sensor.set_quality(&s_state->sensor, config->jpeg_quality) != 0 && format_first) {
+            ESP_LOGE(TAG, "Failed to set JPEG quality");
+            err = ESP_FAIL;
+            goto fail;
+        }
     }
     s_state->sensor.init_status(&s_state->sensor);
 
+#if CONFIG_CAMERA_PY260_SLOW_CAPTURE
+    if (py260_jpeg_threshold && config->xclk_freq_hz == 20000000) {
+        // Starting at a low XCLK can leave early PY260 firmware in QVGA.
+        // Let the 5 MP mode settle before reducing the DVP transfer rate.
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        err = xclk_timer_conf(config->ledc_timer, 5000000);
+        if (err != ESP_OK) {
+            goto fail;
+        }
+        s_state->sensor.xclk_freq_hz = 5000000;
+        s_state->py260_slow_capture = true;
+        ESP_LOGI(TAG, "PY260 capture XCLK switched to 5 MHz");
+    }
+#endif
     cam_start();
 
     return ESP_OK;
@@ -401,14 +555,15 @@ camera_fb_t *esp_camera_fb_get()
     if (s_state == NULL) {
         return NULL;
     }
-    camera_fb_t *fb = cam_take(FB_GET_TIMEOUT);
-    //set the frame properties
-    if (fb) {
-        fb->width = resolution[s_state->sensor.status.framesize].width;
-        fb->height = resolution[s_state->sensor.status.framesize].height;
-        fb->format = s_state->sensor.pixformat;
-    }
-    return fb;
+    return cam_take(FB_GET_TIMEOUT);
+}
+
+// Snapshot metadata before publishing the frame, while mode changes are excluded.
+void camera_set_frame_properties(camera_fb_t *fb)
+{
+    fb->width = resolution[s_state->sensor.status.framesize].width;
+    fb->height = resolution[s_state->sensor.status.framesize].height;
+    fb->format = camera_frame_format(s_state->sensor.pixformat);
 }
 
 void esp_camera_fb_return(camera_fb_t *fb)
@@ -429,90 +584,191 @@ sensor_t *esp_camera_sensor_get()
 
 esp_err_t esp_camera_save_to_nvs(const char *key)
 {
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s) {
+        return ESP_ERR_CAMERA_NOT_DETECTED;
+    }
+
 #if ESP_IDF_VERSION_MAJOR > 3
     nvs_handle_t handle;
 #else
     nvs_handle handle;
 #endif
     esp_err_t ret = nvs_open(key, NVS_READWRITE, &handle);
-
-    if (ret == ESP_OK) {
-        sensor_t *s = esp_camera_sensor_get();
-        if (s != NULL) {
-            ret = nvs_set_blob(handle, CAMERA_SENSOR_NVS_KEY, &s->status, sizeof(camera_status_t));
-            if (ret == ESP_OK) {
-                uint8_t pf = s->pixformat;
-                ret = nvs_set_u8(handle, CAMERA_PIXFORMAT_NVS_KEY, pf);
-            }
-            return ret;
-        } else {
-            return ESP_ERR_CAMERA_NOT_DETECTED;
-        }
-        nvs_close(handle);
-        return ret;
-    } else {
+    if (ret != ESP_OK) {
         return ret;
     }
+
+    cam_lock_settings();
+    camera_nvs_profile_t profile = {
+        .status = s->status,
+        .pixformat = camera_frame_format(s->pixformat),
+    };
+    cam_unlock_settings();
+    ret = nvs_set_blob(handle, CAMERA_PROFILE_NVS_KEY, &profile, sizeof(profile));
+    if (ret == ESP_OK) {
+        ret = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return ret;
+}
+
+static esp_err_t camera_apply_profile(sensor_t *s, camera_nvs_profile_t profile,
+                                      pixformat_t target_format, bool legacy, bool pre_v3)
+{
+    bool format_first = false;
+    camera_status_t st = profile.status;
+    bool restore_quality = target_format == PIXFORMAT_JPEG;
+#if CONFIG_MEGA_CCM_SUPPORT
+    bool early_jpeg = s->id.PID == MEGA_CCM_PID && s->id.VER == MEGA_CCM_EARLY_REVISION &&
+                      target_format == PIXFORMAT_JPEG;
+    if (early_jpeg) {
+        // Legacy and v2 could store native modes. Legacy zero can also
+        // mean init_status cleared the previously selected quality.
+        if (legacy && st.quality == 0) {
+            restore_quality = false;
+        } else if (pre_v3 && st.quality <= 2) {
+            st.quality *= 21;
+        }
+        int quality = restore_quality ? st.quality : s->status.quality;
+        if (!esp32_camera_mega_ccm_fits_capture(st.framesize, quality)) {
+            ESP_LOGW(TAG, "Reconfigure the camera before restoring this PY260 JPEG profile");
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+    format_first = early_jpeg;
+    if (format_first && esp32_camera_mega_ccm_change_mode(s, st.framesize, true) != 0) {
+        ESP_LOGE(TAG, "Failed to restore early PY260 JPEG mode");
+        return ESP_FAIL;
+    }
+#endif
+    if (!format_first && s->set_framesize(s, st.framesize) != 0) {
+        ESP_LOGE(TAG, "Failed to restore frame size");
+        return ESP_ERR_CAMERA_FAILED_TO_SET_FRAME_SIZE;
+    }
+    if (restore_quality && s->set_quality(s, st.quality) != 0) {
+        ESP_LOGE(TAG, "Failed to restore JPEG quality");
+        return ESP_FAIL;
+    }
+    // Unsupported controls are expected. A failed supported control leaves
+    // a partially applied profile and must be visible to the caller.
+#define RESTORE_CONTROL(control, field) do { \
+        int result = s->set_##control(s, st.field); \
+        if (result != 0 && result != SENSOR_ERR_UNSUPPORTED) { \
+            ESP_LOGE(TAG, "Failed to restore " #control " (%d)", result); \
+            return ESP_FAIL; \
+        } \
+    } while (0)
+    RESTORE_CONTROL(ae_level, ae_level);
+    RESTORE_CONTROL(aec2, aec2);
+    RESTORE_CONTROL(aec_value, aec_value);
+    RESTORE_CONTROL(agc_gain, agc_gain);
+    RESTORE_CONTROL(awb_gain, awb_gain);
+    RESTORE_CONTROL(bpc, bpc);
+    RESTORE_CONTROL(brightness, brightness);
+    RESTORE_CONTROL(colorbar, colorbar);
+    RESTORE_CONTROL(contrast, contrast);
+    RESTORE_CONTROL(dcw, dcw);
+    RESTORE_CONTROL(denoise, denoise);
+    RESTORE_CONTROL(exposure_ctrl, aec);
+    RESTORE_CONTROL(gain_ctrl, agc);
+    RESTORE_CONTROL(gainceiling, gainceiling);
+    RESTORE_CONTROL(hmirror, hmirror);
+    RESTORE_CONTROL(lenc, lenc);
+    RESTORE_CONTROL(raw_gma, raw_gma);
+    RESTORE_CONTROL(saturation, saturation);
+    RESTORE_CONTROL(sharpness, sharpness);
+    RESTORE_CONTROL(special_effect, special_effect);
+    RESTORE_CONTROL(vflip, vflip);
+    RESTORE_CONTROL(wb_mode, wb_mode);
+    RESTORE_CONTROL(whitebal, awb);
+    RESTORE_CONTROL(wpc, wpc);
+#undef RESTORE_CONTROL
+    if (!format_first && s->set_pixformat(s, target_format) != 0) {
+        ESP_LOGE(TAG, "Failed to restore pixel format");
+        return ESP_ERR_CAMERA_FAILED_TO_SET_OUT_FORMAT;
+    }
+    return ESP_OK;
 }
 
 esp_err_t esp_camera_load_from_nvs(const char *key)
 {
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s) {
+        return ESP_ERR_CAMERA_NOT_DETECTED;
+    }
+
 #if ESP_IDF_VERSION_MAJOR > 3
     nvs_handle_t handle;
 #else
     nvs_handle handle;
 #endif
-    uint8_t pf;
-
     esp_err_t ret = nvs_open(key, NVS_READWRITE, &handle);
-
-    if (ret == ESP_OK) {
-        sensor_t *s = esp_camera_sensor_get();
-        camera_status_t st;
-        if (s != NULL) {
-            size_t size = sizeof(camera_status_t);
-            ret = nvs_get_blob(handle, CAMERA_SENSOR_NVS_KEY, &st, &size);
-            if (ret == ESP_OK) {
-                s->set_ae_level(s, st.ae_level);
-                s->set_aec2(s, st.aec2);
-                s->set_aec_value(s, st.aec_value);
-                s->set_agc_gain(s, st.agc_gain);
-                s->set_awb_gain(s, st.awb_gain);
-                s->set_bpc(s, st.bpc);
-                s->set_brightness(s, st.brightness);
-                s->set_colorbar(s, st.colorbar);
-                s->set_contrast(s, st.contrast);
-                s->set_dcw(s, st.dcw);
-                s->set_denoise(s, st.denoise);
-                s->set_exposure_ctrl(s, st.aec);
-                s->set_framesize(s, st.framesize);
-                s->set_gain_ctrl(s, st.agc);
-                s->set_gainceiling(s, st.gainceiling);
-                s->set_hmirror(s, st.hmirror);
-                s->set_lenc(s, st.lenc);
-                s->set_quality(s, st.quality);
-                s->set_raw_gma(s, st.raw_gma);
-                s->set_saturation(s, st.saturation);
-                s->set_sharpness(s, st.sharpness);
-                s->set_special_effect(s, st.special_effect);
-                s->set_vflip(s, st.vflip);
-                s->set_wb_mode(s, st.wb_mode);
-                s->set_whitebal(s, st.awb);
-                s->set_wpc(s, st.wpc);
-            }
-            ret = nvs_get_u8(handle, CAMERA_PIXFORMAT_NVS_KEY, &pf);
-            if (ret == ESP_OK) {
-                s->set_pixformat(s, pf);
-            }
-        } else {
-            return ESP_ERR_CAMERA_NOT_DETECTED;
-        }
-        nvs_close(handle);
-        return ret;
-    } else {
+    if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Error (%d) opening nvs key \"%s\"", ret, key);
         return ret;
     }
+
+    camera_nvs_profile_t profile;
+    size_t size = sizeof(profile);
+    ret = nvs_get_blob(handle, CAMERA_PROFILE_NVS_KEY, &profile, &size);
+    bool pre_v3 = ret == ESP_ERR_NVS_NOT_FOUND;
+    if (pre_v3) {
+        size = sizeof(profile);
+        ret = nvs_get_blob(handle, "profile_v2", &profile, &size);
+    }
+    bool legacy = ret == ESP_ERR_NVS_NOT_FOUND;
+    if (legacy) {
+        size = sizeof(profile.status);
+        ret = nvs_get_blob(handle, CAMERA_SENSOR_NVS_KEY, &profile.status, &size);
+        if (ret == ESP_OK && size != sizeof(profile.status)) {
+            ret = ESP_ERR_NVS_INVALID_LENGTH;
+        }
+        if (ret == ESP_OK) {
+            ret = nvs_get_u8(handle, CAMERA_PIXFORMAT_NVS_KEY, &profile.pixformat);
+        }
+    } else if (ret == ESP_OK && size != sizeof(profile)) {
+        ret = ESP_ERR_NVS_INVALID_LENGTH;
+    }
+    nvs_close(handle);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+
+    pixformat_t capture_format = s_saved_config.pixel_format;
+    // Existing profiles store the frame output format, including any conversion.
+    // The sensor must continue to produce the configured input for the capture pipeline.
+    if (profile.pixformat != camera_frame_format(capture_format)) {
+        ESP_LOGW(TAG, "Reconfigure the camera before restoring a profile with a different pixel format");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    // Some sensor setters index resolution[] immediately. Validate even
+    // correctly sized blobs before pausing capture or touching the sensor.
+    framesize_t size_id = profile.status.framesize;
+    const camera_sensor_info_t *info = esp_camera_sensor_get_info(&s->id);
+    if (!info || (unsigned)size_id >= FRAMESIZE_INVALID || size_id > info->max_size ||
+        (capture_format == PIXFORMAT_JPEG && profile.status.quality > 63)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+#if CONFIG_MEGA_CCM_SUPPORT
+    if (s->id.PID == MEGA_CCM_PID && !esp32_camera_mega_ccm_supports_size(size_id)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+#endif
+    // Raw DMA uses fixed geometry. JPEG can reuse the configured capacity
+    // for a smaller image, subject to the PY260 quality check above.
+    framesize_t configured = s_state->capture_framesize;
+    if ((capture_format != PIXFORMAT_JPEG && size_id != configured) ||
+        (size_t)resolution[size_id].width * resolution[size_id].height >
+        (size_t)resolution[configured].width * resolution[configured].height) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    cam_begin_mode_change();
+    ret = camera_apply_profile(s, profile, capture_format, legacy, pre_v3);
+    cam_end_mode_change();
+    return ret;
 }
 
 void esp_camera_return_all(void) {

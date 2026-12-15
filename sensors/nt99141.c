@@ -41,7 +41,8 @@ static int read_reg(uint8_t slv_addr, const uint16_t reg)
 
 static int check_reg_mask(uint8_t slv_addr, uint16_t reg, uint8_t mask)
 {
-    return (read_reg(slv_addr, reg) & mask) == mask;
+    int data = read_reg(slv_addr, reg);
+    return data >= 0 && (data & mask) == mask;
 }
 
 static int read_reg16(uint8_t slv_addr, const uint16_t reg)
@@ -938,8 +939,11 @@ int esp32_camera_nt99141_detect(int slv_addr, sensor_id_t *id)
 {
     if (NT99141_SCCB_ADDR == slv_addr) {
         SCCB_Write16(slv_addr, 0x3008, 0x01);//bank sensor
-        uint16_t h = SCCB_Read16(slv_addr, 0x3000);
-        uint16_t l = SCCB_Read16(slv_addr, 0x3001);
+        int h = SCCB_Read16(slv_addr, 0x3000);
+        int l = SCCB_Read16(slv_addr, 0x3001);
+        if (h < 0 || l < 0) {
+            return 0;
+        }
         uint16_t PID = (h<<8) | l;
         if (NT99141_PID == PID) {
             id->PID = PID;

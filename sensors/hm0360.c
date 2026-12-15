@@ -39,7 +39,8 @@ static int read_reg(uint8_t slv_addr, const uint16_t reg)
 
 static int check_reg_mask(uint8_t slv_addr, uint16_t reg, uint8_t mask)
 {
-    return (read_reg(slv_addr, reg) & mask) == mask;
+    int data = read_reg(slv_addr, reg);
+    return data >= 0 && (data & mask) == mask;
 }
 
 static int read_reg16(uint8_t slv_addr, const uint16_t reg)
@@ -387,13 +388,13 @@ static int _set_pll(sensor_t *sensor, int bypass, int multiplier, int sys_div, i
 static int set_dummy(sensor_t *sensor, int val)
 {
     ESP_LOGW(TAG, "Unsupported");
-    return -1;
+    return SENSOR_ERR_UNSUPPORTED;
 }
 
 static int set_gainceiling_dummy(sensor_t *sensor, gainceiling_t val)
 {
     ESP_LOGW(TAG, "Unsupported");
-    return -1;
+    return SENSOR_ERR_UNSUPPORTED;
 }
 
 static int init_status(sensor_t *sensor)
@@ -421,12 +422,19 @@ static int init_status(sensor_t *sensor)
 int esp32_camera_hm0360_detect(int slv_addr, sensor_id_t *id)
 {
     if (HM1055_SCCB_ADDR == slv_addr) {
-        uint8_t h = SCCB_Read16(slv_addr, MODEL_ID_H);
-        uint8_t l = SCCB_Read16(slv_addr, MODEL_ID_L);
+        int h = SCCB_Read16(slv_addr, MODEL_ID_H);
+        int l = SCCB_Read16(slv_addr, MODEL_ID_L);
+        if (h < 0 || l < 0) {
+            return 0;
+        }
         uint16_t PID = (h << 8) | l;
         if (HM0360_PID == PID) {
+            int revision = SCCB_Read16(slv_addr, SILICON_REV);
+            if (revision < 0) {
+                return 0;
+            }
             id->PID = PID;
-            id->VER = SCCB_Read16(slv_addr, SILICON_REV); 
+            id->VER = revision;
             return PID;
         } else {
             ESP_LOGD(TAG, "Mismatch PID=0x%x", PID);

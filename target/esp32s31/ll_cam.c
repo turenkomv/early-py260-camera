@@ -153,7 +153,9 @@ static void CAMERA_ISR_IRAM_ATTR ll_cam_dma_isr(void *arg)
 
     AXI_DMA.in[cam->dma_num].intr.clr.val = status.val;
 
-    if (status.in_suc_eof_chn_int_st) {
+    if (status.in_dscr_err_chn_int_st) {
+        ll_cam_send_event(cam, CAM_DMA_ERROR_EVENT, &HPTaskAwoken);
+    } else if (status.in_suc_eof_chn_int_st) {
         ll_cam_send_event(cam, CAM_IN_SUC_EOF_EVENT, &HPTaskAwoken);
     }
 
@@ -164,6 +166,8 @@ static void CAMERA_ISR_IRAM_ATTR ll_cam_dma_isr(void *arg)
 
 bool IRAM_ATTR ll_cam_stop(cam_obj_t *cam)
 {
+    AXI_DMA.in[cam->dma_num].intr.ena.in_dscr_err_chn_int_ena = 0;
+    AXI_DMA.in[cam->dma_num].intr.clr.in_dscr_err_chn_int_clr = 1;
     if (cam->jpeg_mode || !cam->psram_mode) {
         AXI_DMA.in[cam->dma_num].intr.ena.in_suc_eof_chn_int_ena = 0;
         AXI_DMA.in[cam->dma_num].intr.clr.in_suc_eof_chn_int_clr = 1;
@@ -187,6 +191,14 @@ bool ll_cam_start(cam_obj_t *cam, int frame_pos)
     LCD_CAM.cam_ctrl1.cam_afifo_reset = 0;
     AXI_DMA.in[cam->dma_num].conf.in_conf0.in_rst_chn = 1;
     AXI_DMA.in[cam->dma_num].conf.in_conf0.in_rst_chn = 0;
+
+    bool staging = ll_cam_uses_jpeg_staging(cam);
+    AXI_DMA.in[cam->dma_num].conf.in_conf1.in_check_owner_chn = staging;
+    if (staging) {
+        ll_cam_prepare_jpeg_staging(cam);
+        AXI_DMA.in[cam->dma_num].intr.clr.in_dscr_err_chn_int_clr = 1;
+        AXI_DMA.in[cam->dma_num].intr.ena.in_dscr_err_chn_int_ena = 1;
+    }
 
     LCD_CAM.cam_ctrl1.cam_rec_data_bytelen = cam->dma_half_buffer_size - 1; // Ping pong operation
 
@@ -439,7 +451,8 @@ esp_err_t ll_cam_init_isr(cam_obj_t *cam)
     esp_err_t ret = ESP_OK;
     ret = esp_intr_alloc_intrstatus(ETS_AXI_PDMA_IN_CH0_INTR_SOURCE + cam->dma_num,
                                      ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_SHARED | CAMERA_ISR_IRAM_FLAG,
-                                     (uint32_t)&AXI_DMA.in[cam->dma_num].intr.st, AXI_DMA_IN_SUC_EOF_CH0_INT_ST_M,
+                                     (uint32_t)&AXI_DMA.in[cam->dma_num].intr.st,
+                                     AXI_DMA_IN_SUC_EOF_CH0_INT_ST_M | AXI_DMA_IN_DSCR_ERR_CH0_INT_ST_M,
                                      ll_cam_dma_isr, cam, &cam->dma_intr_handle);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "AXI DMA interrupt allocation of camera failed");

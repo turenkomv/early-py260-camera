@@ -239,7 +239,9 @@ static void IRAM_ATTR ll_cam_dma_isr(void *arg)
 
     I2S0.int_clr.val = status.val;
 
-    if (status.in_suc_eof) {
+    if (status.in_dscr_err) {
+        ll_cam_send_event(cam, CAM_DMA_ERROR_EVENT, &HPTaskAwoken);
+    } else if (status.in_suc_eof) {
         ll_cam_send_event(cam, CAM_IN_SUC_EOF_EVENT, &HPTaskAwoken);
     }
     if (HPTaskAwoken == pdTRUE) {
@@ -252,6 +254,7 @@ bool IRAM_ATTR ll_cam_stop(cam_obj_t *cam)
 {
     I2S0.conf.rx_start = 0;
     I2S_ISR_DISABLE(in_suc_eof);
+    I2S_ISR_DISABLE(in_dscr_err);
     I2S0.in_link.stop = 1;
     return true;
 }
@@ -283,6 +286,13 @@ bool ll_cam_start(cam_obj_t *cam, int frame_pos)
     I2S0.lc_conf.ahbm_fifo_rst = 0;
     I2S0.lc_conf.ahbm_rst = 1;
     I2S0.lc_conf.ahbm_rst = 0;
+
+    bool staging = ll_cam_uses_jpeg_staging(cam);
+    I2S0.lc_conf.check_owner = staging;
+    if (staging) {
+        ll_cam_prepare_jpeg_staging(cam);
+        I2S_ISR_ENABLE(in_dscr_err);
+    }
 
     I2S0.rx_eof_num = cam->dma_half_buffer_size / sizeof(dma_elem_t);
     I2S0.in_link.addr = ((uint32_t)&cam->dma[0]) & 0xfffff;

@@ -38,6 +38,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/event_groups.h"
 
 #if __has_include("esp_private/periph_ctrl.h")
 # include "esp_private/periph_ctrl.h"
@@ -133,9 +134,37 @@ static inline uint32_t ll_cam_dma_desc_get_size(const cam_dma_desc_t *desc)
 #endif
 }
 
+static inline bool ll_cam_dma_desc_cpu_owned(const volatile cam_dma_desc_t *desc)
+{
+#if CONFIG_IDF_TARGET_ESP32S31
+    return desc->dw0.owner == 0;
+#else
+    return desc->owner == 0;
+#endif
+}
+
+static inline void ll_cam_dma_desc_rearm(volatile cam_dma_desc_t *desc)
+{
+#if CONFIG_IDF_TARGET_ESP32S31
+    desc->dw0.length = 0;
+    desc->dw0.err_eof = 0;
+    desc->dw0.suc_eof = 0;
+    __sync_synchronize();
+    desc->dw0.owner = 1;
+#else
+    desc->length = 0;
+    desc->sosf = 0;
+    desc->eof = 0;
+    __sync_synchronize();
+    desc->owner = 1;
+#endif
+}
+
 typedef enum {
     CAM_IN_SUC_EOF_EVENT = 0,
-    CAM_VSYNC_EVENT
+    CAM_VSYNC_EVENT,
+    CAM_DMA_ERROR_EVENT,
+    CAM_FRAME_RETURNED_EVENT
 } cam_event_t;
 
 typedef enum {
@@ -146,9 +175,11 @@ typedef enum {
 typedef struct {
     camera_fb_t fb;
     uint8_t en;
+    bool jpeg_clean;
+    bool loaned;
+    bool stale;
     //for RGB/YUV modes
     cam_dma_desc_t *dma;
-    size_t fb_offset;
 } cam_frame_t;
 
 typedef struct {
@@ -168,10 +199,20 @@ typedef struct {
 
     QueueHandle_t event_queue;
     QueueHandle_t frame_buffer_queue;
+    EventGroupHandle_t capture_idle;
+    SemaphoreHandle_t mode_mutex;
+    bool quality_unconfirmed;
+    unsigned mode_changes;
+    bool mode_unconfirmed;
     TaskHandle_t task_handle;
     intr_handle_t cam_intr_handle;
 
     uint8_t dma_num;//ESP32-S3
+#if CONFIG_IDF_TARGET_ESP32S3
+    uint8_t dma_rx_fifo_size;
+    uint8_t dma_rx_priority;
+    uint8_t dma_rx_ext_mem_block;
+#endif
     intr_handle_t dma_intr_handle;//ESP32-S3
 #if SOC_GDMA_SUPPORTED
     gdma_channel_handle_t dma_channel_handle;//ESP32-S3
@@ -184,6 +225,7 @@ typedef struct {
     uint32_t recv_size;
     bool swap_data;
     bool psram_mode;
+    bool large_py260_jpeg;
 
     //for RGB/YUV modes
     uint16_t width;
@@ -201,6 +243,18 @@ typedef struct {
     cam_state_t state;
 } cam_obj_t;
 
+static inline bool ll_cam_uses_jpeg_staging(const cam_obj_t *cam)
+{
+    return cam->jpeg_mode && !cam->psram_mode;
+}
+
+static inline bool ll_cam_uses_py260_direct_jpeg(const cam_obj_t *cam)
+{
+    return cam->large_py260_jpeg && cam->psram_mode;
+}
+
+/* Call after resetting the RX channel and before starting the descriptor chain. */
+void ll_cam_prepare_jpeg_staging(cam_obj_t *cam);
 
 bool ll_cam_stop(cam_obj_t *cam);
 bool ll_cam_start(cam_obj_t *cam, int frame_pos);

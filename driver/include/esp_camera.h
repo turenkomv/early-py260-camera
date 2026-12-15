@@ -156,7 +156,10 @@ typedef struct {
 #endif
 
     int sccb_i2c_port;              /*!< If pin_sccb_sda is -1, use the already configured I2C bus by number */
-    size_t jpeg_buffer_size;        /*!< Size of the JPEG frame buffer in bytes. Set to 0 to use the default size */
+    size_t jpeg_buffer_size;        /*!< Size of each JPEG frame buffer in bytes. Set to 0 to use the configured default.
+                                        With automatic sizing, an early PY260 at quality 0..20 requires at least two bytes
+                                        per three pixels per frame buffer and may use up to one byte per pixel in PSRAM.
+                                        Initialization fails if the minimum cannot be allocated. */
 } camera_config_t;
 
 /**
@@ -205,6 +208,9 @@ esp_err_t esp_camera_deinit(void);
 /**
  * @brief Obtain pointer to a frame buffer.
  *
+ * When PY260 capture pauses while a frame is held,
+ * return that frame before waiting for a newly captured one.
+ *
  * @return pointer to the frame buffer
  */
 camera_fb_t* esp_camera_fb_get(void);
@@ -233,7 +239,21 @@ esp_err_t esp_camera_save_to_nvs(const char *key);
 /**
  * @brief Load camera settings from non-volatile-storage (NVS)
  *
+ * Early PY260 JPEG profiles stored under "sensor" map native qualities 1 and 2
+ * to 21 and 42. An ambiguous legacy zero retains the active quality.
+ * profile_v2 maps 0/1/2 to 0/21/42. profile_v3 uses the public scale directly.
+ * Smaller JPEG modes may be restored if the buffers accommodate the quality.
+ * Raw capture requires the configured frame size. Unsupported controls are
+ * skipped. Failure can leave some controls already applied. On early PY260 a
+ * failed mode change attempts rollback. If the mode cannot be confirmed,
+ * capture stays paused until a successful mode change or reinitialization.
+ * A failed early PY260 JPEG quality write independently pauses capture
+ * until quality is successfully written again or the camera is reinitialized.
+ *
  * @param key   A unique nvs key name for the camera settings
+ * @return ESP_OK on success, an NVS error, ESP_ERR_INVALID_ARG for an invalid
+ *         frame size or JPEG quality, ESP_ERR_INVALID_STATE for an incompatible
+ *         capture configuration, or an error applying a supported setting.
  */
 esp_err_t esp_camera_load_from_nvs(const char *key);
 
@@ -248,7 +268,16 @@ void esp_camera_return_all(void);
 bool esp_camera_available_frames(void);
 
 /**
- * @brief Enable or disable PSRAM DMA mode at runtime.
+ * @brief Request or disable direct DMA to PSRAM at runtime.
+ *
+ * On ESP32-S3, early PY260 5 MP JPEG at quality 0 uses VSYNC to end direct
+ * DMA into PSRAM with one or two frame buffers. With two buffers, the driver
+ * waits for any ongoing DMA before handing out a queued frame. New captures
+ * start after the application returns every frame it holds. With more than
+ * two buffers the driver receives the stream through SRAM. With SRAM staging
+ * and multiple buffers the same reader exclusion applies. Queued frames can
+ * still be replaced in CAMERA_GRAB_LATEST mode. This also applies
+ * if the frame buffer allows switching to quality 0 after initialization.
  *
  * @param enable  True to enable PSRAM DMA mode, false to disable it.
  * @return
@@ -270,9 +299,9 @@ esp_err_t esp_camera_set_psram_mode(bool enable);
 esp_err_t esp_camera_reconfigure(const camera_config_t *config);
 
 /**
- * @brief Get current PSRAM DMA mode state.
+ * @brief Get the requested PSRAM DMA mode.
  *
- * @return True if PSRAM DMA is enabled, false otherwise.
+ * @return True if direct DMA to PSRAM was requested, false otherwise.
  */
 bool esp_camera_get_psram_mode(void);
 

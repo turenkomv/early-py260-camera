@@ -282,8 +282,8 @@ static int init_status(sensor_t *sensor)
     return 0;
 }
 
-static int set_dummy(sensor_t *sensor, int val){ return -1; }
-static int set_gainceiling_dummy(sensor_t *sensor, gainceiling_t val){ return -1; }
+static int set_dummy(sensor_t *sensor, int val){ return SENSOR_ERR_UNSUPPORTED; }
+static int set_gainceiling_dummy(sensor_t *sensor, gainceiling_t val){ return SENSOR_ERR_UNSUPPORTED; }
 
 static int set_xclk(sensor_t *sensor, int timer, int xclk)
 {
@@ -296,8 +296,11 @@ static int set_xclk(sensor_t *sensor, int timer, int xclk)
 int esp32_camera_sc031gs_detect(int slv_addr, sensor_id_t *id)
 {
     if (SC031GS_SCCB_ADDR == slv_addr) {
-        uint8_t MIDL = SCCB_Read16(slv_addr, SC031GS_PID_HIGH_REG);
-        uint8_t MIDH = SCCB_Read16(slv_addr, SC031GS_PID_LOW_REG);
+        int MIDL = SCCB_Read16(slv_addr, SC031GS_PID_HIGH_REG);
+        int MIDH = SCCB_Read16(slv_addr, SC031GS_PID_LOW_REG);
+        if (MIDL < 0 || MIDH < 0) {
+            return 0;
+        }
         uint16_t PID = MIDH << 8 | MIDL;
         if (SC031GS_PID == PID) {
             id->PID = PID;

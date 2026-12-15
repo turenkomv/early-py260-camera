@@ -10,6 +10,10 @@
 #define __SENSOR_H__
 #include <stdint.h>
 #include <stdbool.h>
+#include <errno.h>
+
+// Optional controls must distinguish an unsupported operation from a bus error.
+#define SENSOR_ERR_UNSUPPORTED (-ENOTSUP)
 
 #ifdef __cplusplus
 extern "C" {

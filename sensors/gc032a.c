@@ -320,12 +320,12 @@ static int init_status(sensor_t *sensor)
 static int set_dummy(sensor_t *sensor, int val)
 {
     ESP_LOGW(TAG, "Unsupported");
-    return -1;
+    return SENSOR_ERR_UNSUPPORTED;
 }
 static int set_gainceiling_dummy(sensor_t *sensor, gainceiling_t val)
 {
     ESP_LOGW(TAG, "Unsupported");
-    return -1;
+    return SENSOR_ERR_UNSUPPORTED;
 }
 
 int esp32_camera_gc032a_detect(int slv_addr, sensor_id_t *id)

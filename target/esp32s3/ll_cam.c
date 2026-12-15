@@ -152,7 +152,9 @@ static void CAMERA_ISR_IRAM_ATTR ll_cam_dma_isr(void *arg)
 
     GDMA.channel[cam->dma_num].in.int_clr.val = status.val;
 
-    if (status.in_suc_eof) {
+    if (status.in_dscr_err) {
+        ll_cam_send_event(cam, CAM_DMA_ERROR_EVENT, &HPTaskAwoken);
+    } else if (status.in_suc_eof) {
         ll_cam_send_event(cam, CAM_IN_SUC_EOF_EVENT, &HPTaskAwoken);
     }
 
@@ -163,6 +165,8 @@ static void CAMERA_ISR_IRAM_ATTR ll_cam_dma_isr(void *arg)
 
 bool IRAM_ATTR ll_cam_stop(cam_obj_t *cam)
 {
+    GDMA.channel[cam->dma_num].in.int_ena.in_dscr_err = 0;
+    GDMA.channel[cam->dma_num].in.int_clr.in_dscr_err = 1;
     if (cam->jpeg_mode || !cam->psram_mode) {
         GDMA.channel[cam->dma_num].in.int_ena.in_suc_eof = 0;
         GDMA.channel[cam->dma_num].in.int_clr.in_suc_eof = 1;
@@ -175,7 +179,8 @@ bool ll_cam_start(cam_obj_t *cam, int frame_pos)
 {
     LCD_CAM.cam_ctrl1.cam_start = 0;
 
-    if (cam->jpeg_mode || !cam->psram_mode) {
+    bool py260_direct_jpeg = ll_cam_uses_py260_direct_jpeg(cam);
+    if (!py260_direct_jpeg && (cam->jpeg_mode || !cam->psram_mode)) {
         GDMA.channel[cam->dma_num].in.int_clr.in_suc_eof = 1;
         GDMA.channel[cam->dma_num].in.int_ena.in_suc_eof = 1;
     }
@@ -187,6 +192,25 @@ bool ll_cam_start(cam_obj_t *cam, int frame_pos)
     GDMA.channel[cam->dma_num].in.conf0.in_rst = 1;
     GDMA.channel[cam->dma_num].in.conf0.in_rst = 0;
 
+    bool staging = ll_cam_uses_jpeg_staging(cam);
+    GDMA.channel[cam->dma_num].in.conf1.in_check_owner = staging;
+    if (staging) {
+        ll_cam_prepare_jpeg_staging(cam);
+        GDMA.channel[cam->dma_num].in.int_clr.in_dscr_err = 1;
+        GDMA.channel[cam->dma_num].in.int_ena.in_dscr_err = 1;
+    }
+
+    if (py260_direct_jpeg) {
+        // Give the direct PSRAM transfer enough bus time during the PY260's bursts.
+        // End the transfer at VSYNC and keep the CPU out of the byte-count EOF path.
+        GDMA.channel[cam->dma_num].in.int_clr.val = ~0;
+        GDMA.channel[cam->dma_num].in.conf0.in_data_burst_en = 1;
+        GDMA.channel[cam->dma_num].in.conf0.indscr_burst_en = 1;
+        GDMA.channel[cam->dma_num].in.conf1.in_ext_mem_bk_size = 1; // 32-byte blocks
+        GDMA.sram_size[cam->dma_num].in.in_size = 8; // 80-byte L2 FIFO
+        GDMA.channel[cam->dma_num].in.pri.rx_pri = 15;
+    }
+    LCD_CAM.cam_ctrl.cam_vs_eof_en = py260_direct_jpeg;
     LCD_CAM.cam_ctrl1.cam_rec_data_bytelen = cam->dma_half_buffer_size - 1; // Ping pong operation
 
     if (!cam->psram_mode) {
@@ -214,6 +238,11 @@ esp_err_t ll_cam_deinit(cam_obj_t *cam)
         cam->dma_intr_handle = NULL;
     }
     if (cam->dma_channel_handle) {
+        if (ll_cam_uses_py260_direct_jpeg(cam)) {
+            GDMA.sram_size[cam->dma_num].in.in_size = cam->dma_rx_fifo_size;
+            GDMA.channel[cam->dma_num].in.pri.rx_pri = cam->dma_rx_priority;
+            GDMA.channel[cam->dma_num].in.conf1.in_ext_mem_bk_size = cam->dma_rx_ext_mem_block;
+        }
         // gdma_disconnect(cam->dma_channel_handle); // not needed since code never calls gdma_connect() to connect channel to peripheral
         gdma_del_channel(cam->dma_channel_handle);
         cam->dma_channel_handle = NULL;
@@ -284,6 +313,9 @@ static esp_err_t ll_cam_dma_init(cam_obj_t *cam)
     }
 #endif
     ll_cam_dma_reset(cam);
+    cam->dma_rx_fifo_size = GDMA.sram_size[cam->dma_num].in.in_size;
+    cam->dma_rx_priority = GDMA.channel[cam->dma_num].in.pri.rx_pri;
+    cam->dma_rx_ext_mem_block = GDMA.channel[cam->dma_num].in.conf1.in_ext_mem_bk_size;
     return ESP_OK;
 }
 
@@ -453,7 +485,8 @@ esp_err_t ll_cam_init_isr(cam_obj_t *cam)
                                      gdma_periph_signals.groups[0].pairs[cam->dma_num].rx_irq_id,
 #endif
                                      ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_SHARED | CAMERA_ISR_IRAM_FLAG,
-                                     (uint32_t)&GDMA.channel[cam->dma_num].in.int_st, GDMA_IN_SUC_EOF_CH0_INT_ST_M,
+                                     (uint32_t)&GDMA.channel[cam->dma_num].in.int_st,
+                                     GDMA_IN_SUC_EOF_CH0_INT_ST_M | GDMA_IN_DSCR_ERR_CH0_INT_ST_M,
                                      ll_cam_dma_isr, cam, &cam->dma_intr_handle);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "DMA interrupt allocation of camera failed");
@@ -480,6 +513,9 @@ void ll_cam_do_vsync(cam_obj_t *cam)
 
 uint8_t ll_cam_get_dma_align(cam_obj_t *cam)
 {
+    if (ll_cam_uses_py260_direct_jpeg(cam)) {
+        return 32;
+    }
     return 16 << GDMA.channel[cam->dma_num].in.conf1.in_ext_mem_bk_size;
 }
 
@@ -565,9 +601,16 @@ bool ll_cam_dma_sizes(cam_obj_t *cam)
     if (cam->jpeg_mode) {
         if (cam->psram_mode) {
             cam->dma_buffer_size = cam->recv_size;
-            cam->dma_half_buffer_size = 1024;
+            bool py260_direct_jpeg = ll_cam_uses_py260_direct_jpeg(cam);
+            cam->dma_half_buffer_size = py260_direct_jpeg ? 32768 : 1024;
             cam->dma_half_buffer_cnt = cam->dma_buffer_size / cam->dma_half_buffer_size;
-            cam->dma_node_buffer_size = cam->dma_half_buffer_size;
+            cam->dma_node_buffer_size = py260_direct_jpeg ? 2048 : cam->dma_half_buffer_size;
+        } else if (cam->large_py260_jpeg) {
+            // Process several descriptors per interrupt to sustain the 5 MP DVP stream.
+            cam->dma_node_buffer_size = 2048;
+            cam->dma_half_buffer_size = 4096;
+            cam->dma_half_buffer_cnt = CONFIG_CAMERA_DMA_BUFFER_SIZE_MAX / cam->dma_half_buffer_size;
+            cam->dma_buffer_size = cam->dma_half_buffer_cnt * cam->dma_half_buffer_size;
         } else {
             cam->dma_half_buffer_cnt = 16;
             cam->dma_buffer_size = cam->dma_half_buffer_cnt * 1024;

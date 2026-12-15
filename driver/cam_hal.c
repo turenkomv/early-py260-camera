@@ -16,6 +16,7 @@
 #include <string.h>
 #include <stdalign.h>
 #include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "ll_cam.h"
@@ -65,6 +66,8 @@ static cam_obj_t *cam_obj = NULL;
 
 static volatile bool g_psram_dma_mode = CAMERA_PSRAM_DMA_ENABLED;
 static portMUX_TYPE g_psram_dma_lock = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE g_frame_queue_lock = portMUX_INITIALIZER_UNLOCKED;
+#define CAM_CAPTURE_IDLE BIT0
 
 /* At top of cam_hal.c – one switch for noisy ISR prints */
 #ifndef CAM_LOG_SPAM_EVERY_FRAME
@@ -86,10 +89,13 @@ static inline size_t dcache_line_size(void)
 {
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
     /* cache_hal_get_cache_line_size() added extra argument from IDF 5.2 */
-    return cache_hal_get_cache_line_size(CACHE_LL_LEVEL_EXT_MEM, CACHE_TYPE_DATA);
+    size_t line = cache_hal_get_cache_line_size(CACHE_LL_LEVEL_EXT_MEM, CACHE_TYPE_DATA);
+    return line ? line : 32;
+#elif CONFIG_IDF_TARGET_ESP32S3 && defined(CONFIG_ESP32S3_DATA_CACHE_LINE_SIZE)
+    return CONFIG_ESP32S3_DATA_CACHE_LINE_SIZE;
+#elif CONFIG_IDF_TARGET_ESP32S2 && CONFIG_ESP32S2_DATA_CACHE_LINE_16B
+    return 16;
 #else
-    /* Older releases only expose the ROM helper, all current targets
-     * have a 32‑byte DCache line */
     return 32;
 #endif
 }
@@ -103,9 +109,6 @@ static inline size_t dcache_line_size(void)
 static inline void cam_drop_psram_cache(void *addr, size_t len)
 {
     size_t line = dcache_line_size();
-    if (line == 0) {
-        line = 32; /* sane fallback */
-    }
     uintptr_t start = (uintptr_t)addr & ~(line - 1);
     size_t sync_len = (len + ((uintptr_t)addr - start) + line - 1) & ~(line - 1);
     esp_cache_msync((void *)start, sync_len,
@@ -172,9 +175,8 @@ static int cam_verify_jpeg_eoi(const uint8_t *inbuf, uint32_t length, bool searc
     }
 
     if (search_forward) {
-        /* Scan forward to honor the earliest marker in the buffer. This avoids
-         * returning an EOI that belongs to a larger previous frame when the tail
-         * of that frame still resides in PSRAM. JPEG data is pseudo random, so
+        /* Scan forward to honor the earliest marker in the buffer.
+         * JPEG data is pseudo random, so
          * the first marker byte appears rarely; test four positions per load to
          * reduce memory traffic. */
         const uint8_t *pat = JPEG_EOI_BYTES;
@@ -219,34 +221,139 @@ static int cam_verify_jpeg_eoi(const uint8_t *inbuf, uint32_t length, bool searc
     return -1;
 }
 
-static bool cam_get_next_frame(int * frame_pos)
+static bool cam_get_next_frame(int *frame_pos, bool needs_clean_buffer)
 {
-    if(!cam_obj->frames[*frame_pos].en){
-        for (int x = 0; x < cam_obj->frame_cnt; x++) {
-            if (cam_obj->frames[x].en) {
-                *frame_pos = x;
-                return true;
+    portENTER_CRITICAL(&g_frame_queue_lock);
+    int next = cam_obj->frames[*frame_pos].en ? *frame_pos : -1;
+    if (next < 0 || (needs_clean_buffer && !cam_obj->frames[next].jpeg_clean)) {
+        for (int i = 0; i < cam_obj->frame_cnt; ++i) {
+            if (cam_obj->frames[i].en) {
+                if (!needs_clean_buffer || cam_obj->frames[i].jpeg_clean) {
+                    next = i;
+                    break;
+                }
+                if (next < 0) {
+                    next = i;
+                }
             }
         }
-    } else {
-        return true;
     }
-    return false;
+    portEXIT_CRITICAL(&g_frame_queue_lock);
+    if (next < 0) {
+        return false;
+    }
+    *frame_pos = next;
+    return true;
 }
 
-static bool cam_start_frame(int * frame_pos)
+void ll_cam_prepare_jpeg_staging(cam_obj_t *cam)
 {
-    if (cam_get_next_frame(frame_pos)) {
-        if(ll_cam_start(cam_obj, *frame_pos)){
-            // Vsync the frame manually
-            ll_cam_do_vsync(cam_obj);
-            uint64_t us = (uint64_t)esp_timer_get_time();
-            cam_obj->frames[*frame_pos].fb.timestamp.tv_sec = us / 1000000UL;
-            cam_obj->frames[*frame_pos].fb.timestamp.tv_usec = us % 1000000UL;
-            return true;
+    // VSYNC may leave the last chunk partially written. DMA is stopped here.
+    memset(cam->dma_buffer, 0, cam->dma_buffer_size);
+    for (size_t i = 0; i < cam->dma_node_cnt; ++i) {
+        ll_cam_dma_desc_rearm(&cam->dma[i]);
+    }
+}
+
+static bool cam_prepare_jpeg_frame(cam_frame_t *frame)
+{
+    // VSYNC can stop DMA partway through the final chunk. Clear the
+    // buffer before capture so its unwritten tail cannot contain an old EOI.
+    uint8_t *buf = frame->fb.buf;
+    memset(buf, 0, cam_obj->fb_size);
+    if (esp_ptr_external_ram(buf)) {
+        size_t line = dcache_line_size();
+        size_t sync_len = (cam_obj->fb_size + line - 1) & ~(line - 1);
+        esp_err_t err = esp_cache_msync(buf, sync_len, ESP_CACHE_MSYNC_FLAG_INVALIDATE);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to prepare PSRAM JPEG buffer: %s", esp_err_to_name(err));
+            return false;
         }
     }
-    return false;
+    if (ll_cam_uses_py260_direct_jpeg(cam_obj)) {
+        for (size_t i = 0; i < cam_obj->dma_node_cnt; ++i) {
+            ll_cam_dma_desc_rearm(&frame->dma[i]);
+        }
+    }
+    frame->jpeg_clean = true;
+    return true;
+}
+
+static size_t cam_direct_jpeg_vsync_len(const cam_frame_t *frame)
+{
+    size_t limit = cam_obj->fb_size;
+    size_t node_size = cam_obj->dma_node_buffer_size;
+    for (size_t i = 0; i < cam_obj->dma_node_cnt; ++i) {
+        size_t length = ll_cam_dma_desc_get_length(&frame->dma[i]);
+        if (length < node_size) {
+            // A partial descriptor gives the final length. A zero length
+            // can mean VSYNC arrived before the last descriptor was stored.
+            size_t end = i * node_size + (length ? length : node_size);
+            return end < limit ? end : limit;
+        }
+    }
+    return limit;
+}
+
+static bool cam_reserve_capture(void)
+{
+    if (!cam_obj->capture_idle) {
+        return true;
+    }
+
+    portENTER_CRITICAL(&g_frame_queue_lock);
+    for (int i = 0; i < cam_obj->frame_cnt; ++i) {
+        if (cam_obj->frames[i].loaned) {
+            portEXIT_CRITICAL(&g_frame_queue_lock);
+            return false;
+        }
+    }
+    xEventGroupClearBits(cam_obj->capture_idle, CAM_CAPTURE_IDLE);
+    portEXIT_CRITICAL(&g_frame_queue_lock);
+    return true;
+}
+
+static void cam_finish_capture(void)
+{
+    if (cam_obj->capture_idle) {
+        xEventGroupSetBits(cam_obj->capture_idle, CAM_CAPTURE_IDLE);
+    }
+}
+
+static bool cam_start_frame(int *frame_pos, bool at_vsync)
+{
+    bool needs_clean_buffer = cam_obj->psram_mode && cam_obj->jpeg_mode;
+    if (!cam_get_next_frame(frame_pos, needs_clean_buffer)) {
+        return false;
+    }
+
+    cam_frame_t *frame = &cam_obj->frames[*frame_pos];
+    if (needs_clean_buffer && !frame->jpeg_clean) {
+        cam_prepare_jpeg_frame(frame);
+        // DMA is stopped. Discard edges queued during preparation and
+        // use the next VSYNC to start the transfer.
+        xQueueReset(cam_obj->event_queue);
+        return false;
+    }
+
+    if (!at_vsync || !cam_reserve_capture()) {
+        return false;
+    }
+    portENTER_CRITICAL(&g_frame_queue_lock);
+    bool paused = cam_obj->mode_changes != 0 || cam_obj->mode_unconfirmed ||
+                  cam_obj->quality_unconfirmed;
+    frame->stale = paused;
+    portEXIT_CRITICAL(&g_frame_queue_lock);
+    if (paused || !ll_cam_start(cam_obj, *frame_pos)) {
+        cam_finish_capture();
+        return false;
+    }
+    frame->jpeg_clean = false;
+    ll_cam_do_vsync(cam_obj);
+    uint64_t us = (uint64_t)esp_timer_get_time();
+    frame->fb.timestamp.tv_sec = us / 1000000UL;
+    frame->fb.timestamp.tv_usec = us % 1000000UL;
+    return true;
 }
 
 void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t cam_event, BaseType_t * HPTaskAwoken)
@@ -255,13 +362,113 @@ void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t cam_event, BaseType
         ll_cam_stop(cam);
         cam->state = CAM_STATE_IDLE;
 #if CAM_LOG_SPAM_EVERY_FRAME
-        ESP_DRAM_LOGD(TAG, "EV-%s-OVF", cam_event==CAM_IN_SUC_EOF_EVENT ? "EOF" : "VSYNC");
+        const char *event = cam_event == CAM_VSYNC_EVENT ? DRAM_STR("VSYNC") :
+                            cam_event == CAM_DMA_ERROR_EVENT ? DRAM_STR("DMA-ERR") : DRAM_STR("EOF");
+        ESP_DRAM_LOGD(TAG, "EV-%s-OVF", event);
 #else
         static uint16_t ovf_cnt = 0;
-        CAM_WARN_THROTTLE(ovf_cnt,
-                          cam_event==CAM_IN_SUC_EOF_EVENT ? "EV-EOF-OVF" : "EV-VSYNC-OVF");
+        CAM_WARN_THROTTLE(ovf_cnt, cam_event == CAM_VSYNC_EVENT ? DRAM_STR("EV-VSYNC-OVF") :
+                                   cam_event == CAM_DMA_ERROR_EVENT ? DRAM_STR("EV-DMA-ERR-OVF") :
+                                                                     DRAM_STR("EV-EOF-OVF"));
 #endif
     }
+}
+
+static size_t cam_dma_chunk_output_size(void)
+{
+    return (cam_obj->dma_half_buffer_size * cam_obj->fb_bytes_per_pixel) /
+           (cam_obj->dma_bytes_per_item * cam_obj->in_bytes_per_pixel);
+}
+
+static bool cam_release_frame(camera_fb_t *fb)
+{
+    for (int i = 0; i < cam_obj->frame_cnt; ++i) {
+        if (&cam_obj->frames[i].fb == fb) {
+            cam_obj->frames[i].loaned = false;
+            cam_obj->frames[i].en = 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+void cam_lock_settings(void)
+{
+    xSemaphoreTakeRecursive(cam_obj->mode_mutex, portMAX_DELAY);
+}
+
+void cam_unlock_settings(void)
+{
+    xSemaphoreGiveRecursive(cam_obj->mode_mutex);
+}
+
+void cam_begin_mode_change(void)
+{
+    cam_lock_settings();
+    portENTER_CRITICAL(&g_frame_queue_lock);
+    if (cam_obj->mode_changes++ == 0) {
+        // An in-flight transfer can finish after the sensor has switched modes.
+        // Release queued frames only. Readers keep ownership of their buffers.
+        for (int i = 0; i < cam_obj->frame_cnt; ++i) {
+            cam_obj->frames[i].stale = true;
+        }
+        camera_fb_t *fb;
+        while (xQueueReceive(cam_obj->frame_buffer_queue, &fb, 0) == pdTRUE) {
+            cam_release_frame(fb);
+        }
+    }
+    portEXIT_CRITICAL(&g_frame_queue_lock);
+}
+
+// Independent of the nesting depth: ending a failed NVS restore must not
+// restart capture if the sensor no longer has a known resolution.
+void cam_set_mode_confirmed(bool confirmed)
+{
+    portENTER_CRITICAL(&g_frame_queue_lock);
+    cam_obj->mode_unconfirmed = !confirmed;
+    portEXIT_CRITICAL(&g_frame_queue_lock);
+}
+
+// A successful resolution change cannot confirm a failed quality write.
+void cam_set_quality_confirmed(bool confirmed)
+{
+    portENTER_CRITICAL(&g_frame_queue_lock);
+    cam_obj->quality_unconfirmed = !confirmed;
+    portEXIT_CRITICAL(&g_frame_queue_lock);
+}
+
+void cam_end_mode_change(void)
+{
+    portENTER_CRITICAL(&g_frame_queue_lock);
+    --cam_obj->mode_changes;
+    portEXIT_CRITICAL(&g_frame_queue_lock);
+    cam_unlock_settings();
+}
+
+static void cam_queue_frame(cam_frame_t *frame)
+{
+    camera_fb_t *fb = &frame->fb;
+    portENTER_CRITICAL(&g_frame_queue_lock);
+    if (frame->stale) {
+        portEXIT_CRITICAL(&g_frame_queue_lock);
+        return;
+    }
+    camera_set_frame_properties(fb);
+    frame->en = 0;
+    if (xQueueSend(cam_obj->frame_buffer_queue, &fb, 0) != pdTRUE) {
+        camera_fb_t *old_fb;
+        if (xQueueReceive(cam_obj->frame_buffer_queue, &old_fb, 0) == pdTRUE) {
+            if (xQueueSend(cam_obj->frame_buffer_queue, &fb, 0) != pdTRUE) {
+                frame->en = 1;
+                ESP_CAMERA_ETS_PRINTF(DRAM_STR("cam_hal: FBQ-SND\r\n"));
+            }
+            cam_release_frame(old_fb);
+        } else {
+            frame->en = 1;
+            ESP_CAMERA_ETS_PRINTF(DRAM_STR("cam_hal: FBQ-RCV\r\n"));
+        }
+    }
+    portEXIT_CRITICAL(&g_frame_queue_lock);
 }
 
 //Copy frame from DMA dma_buffer to frame dma_buffer
@@ -269,6 +476,7 @@ static void cam_task(void *arg)
 {
     int cnt = 0;
     int frame_pos = 0;
+    const size_t pixels_per_dma = cam_dma_chunk_output_size();
     cam_obj->state = CAM_STATE_IDLE;
     cam_event_t cam_event = 0;
 
@@ -280,9 +488,10 @@ static void cam_task(void *arg)
         switch (cam_obj->state) {
 
             case CAM_STATE_IDLE: {
-                if (cam_event == CAM_VSYNC_EVENT) {
-                    //DBG_PIN_SET(1);
-                    if(cam_start_frame(&frame_pos)){
+                // Queue overflow can stop DMA in the ISR before this task runs.
+                cam_finish_capture();
+                if (cam_event == CAM_VSYNC_EVENT || cam_event == CAM_FRAME_RETURNED_EVENT) {
+                    if (cam_start_frame(&frame_pos, cam_event == CAM_VSYNC_EVENT)) {
                         cam_obj->frames[frame_pos].fb.len = 0;
                         cam_obj->state = CAM_STATE_READ_BUF;
                     }
@@ -293,26 +502,62 @@ static void cam_task(void *arg)
 
             case CAM_STATE_READ_BUF: {
                 camera_fb_t * frame_buffer_event = &cam_obj->frames[frame_pos].fb;
-                size_t pixels_per_dma = (cam_obj->dma_half_buffer_size * cam_obj->fb_bytes_per_pixel) / (cam_obj->dma_bytes_per_item * cam_obj->in_bytes_per_pixel);
-
-                if (cam_event == CAM_IN_SUC_EOF_EVENT) {
+                if (cam_event == CAM_DMA_ERROR_EVENT) {
+                    if (frame_buffer_event->len != cam_obj->fb_size) {
+                        ll_cam_stop(cam_obj);
+                        cam_finish_capture();
+                        cam_obj->state = CAM_STATE_IDLE;
+                    }
+                } else if (cam_event == CAM_IN_SUC_EOF_EVENT) {
                     if(!cam_obj->psram_mode){
-                        if (cam_obj->fb_size < (frame_buffer_event->len + pixels_per_dma)) {
+                        if (cam_obj->jpeg_mode && frame_buffer_event->len == cam_obj->fb_size) {
+                            continue;
+                        }
+                        if (!cam_obj->jpeg_mode && cam_obj->fb_size < (frame_buffer_event->len + pixels_per_dma)) {
                             ESP_CAMERA_ETS_PRINTF(DRAM_STR("cam_hal: FB-OVF\r\n"));
                             ll_cam_stop(cam_obj);
                             continue;
                         }
+                        size_t chunk_offset = (cnt % cam_obj->dma_half_buffer_cnt) * cam_obj->dma_half_buffer_size;
+                        uint8_t *chunk = cam_obj->dma_buffer + chunk_offset;
+                        size_t first_node = chunk_offset / cam_obj->dma_node_buffer_size;
+                        size_t nodes = cam_obj->dma_half_buffer_size / cam_obj->dma_node_buffer_size;
+                        if (cam_obj->jpeg_mode) {
+                            // DMA cannot reuse a chunk until the CPU hands all its nodes back.
+                            bool complete = true;
+                            for (size_t i = 0; i < nodes; ++i) {
+                                complete &= ll_cam_dma_desc_cpu_owned(&cam_obj->dma[first_node + i]);
+                            }
+                            if (!complete) {
+                                ll_cam_stop(cam_obj);
+                                cam_finish_capture();
+                                cam_obj->state = CAM_STATE_IDLE;
+                                continue;
+                            }
+                            __sync_synchronize();
+                        }
                         frame_buffer_event->len += ll_cam_memcpy(cam_obj,
                             &frame_buffer_event->buf[frame_buffer_event->len],
-                            &cam_obj->dma_buffer[(cnt % cam_obj->dma_half_buffer_cnt) * cam_obj->dma_half_buffer_size],
-                            cam_obj->dma_half_buffer_size);
+                            chunk, cam_obj->dma_half_buffer_size);
+                        if (cam_obj->jpeg_mode) {
+                            if (frame_buffer_event->len >= cam_obj->fb_size) {
+                                // Keep the prefix until VSYNC so a valid EOI survives trailing padding.
+                                frame_buffer_event->len = cam_obj->fb_size;
+                                ll_cam_stop(cam_obj);
+                            } else {
+                                memset(chunk, 0, cam_obj->dma_half_buffer_size);
+                                // Publish the head last so the whole chunk is ready when DMA sees it.
+                                for (size_t i = nodes; i > 0; --i) {
+                                    ll_cam_dma_desc_rearm(&cam_obj->dma[first_node + i - 1]);
+                                }
+                            }
+                        }
                     } else {
-                        // stop if the next DMA copy would exceed the framebuffer slot
-                        // size, since we're called only after the copy occurs
-                        // This effectively reduces maximum usable frame buffer size
-                        // by one DMA operation, as we can't predict here, if the next
-                        // cam event will be a VSYNC
-                        if (cnt + 1 >= cam_obj->frame_copy_cnt) {
+                        if (cam_obj->jpeg_mode) {
+                            if (cnt >= cam_obj->dma_half_buffer_cnt) {
+                                continue;
+                            }
+                        } else if (cnt + 1 >= cam_obj->frame_copy_cnt) {
                             ESP_CAMERA_ETS_PRINTF(DRAM_STR("cam_hal: DMA overflow\r\n"));
                             ll_cam_stop(cam_obj);
                             cam_obj->state = CAM_STATE_IDLE;
@@ -345,6 +590,7 @@ static void cam_task(void *arg)
                                                       "NO-SOI - JPEG start marker missing (PSRAM)");
                                 }
                                 ll_cam_stop(cam_obj);
+                                cam_finish_capture();
                                 cam_obj->state = CAM_STATE_IDLE;
                                 continue;
                             }
@@ -360,6 +606,7 @@ static void cam_task(void *arg)
                                                       "NO-SOI - JPEG start marker missing");
                                 }
                                 ll_cam_stop(cam_obj);
+                                cam_finish_capture();
                                 cam_obj->state = CAM_STATE_IDLE;
                                 continue;
                             }
@@ -372,27 +619,38 @@ static void cam_task(void *arg)
                     //DBG_PIN_SET(1);
                     ll_cam_stop(cam_obj);
 
-                    if (cnt || !cam_obj->jpeg_mode || cam_obj->psram_mode) {
+                    // A small JPEG may fit entirely in the first partial SRAM chunk.
+                    bool first_partial = !cnt && cam_obj->jpeg_mode && !cam_obj->psram_mode;
+                    {
                         if (cam_obj->jpeg_mode) {
                             if (!cam_obj->psram_mode) {
-                                if (cam_obj->fb_size < (frame_buffer_event->len + pixels_per_dma)) {
-                                    ESP_CAMERA_ETS_PRINTF(DRAM_STR("cam_hal: FB-OVF\r\n"));
-                                    cnt--;
-                                } else {
+                                // VSYNC can leave a partial DMA chunk containing the JPEG EOI.
+                                // The allocation has room for a full copy; only expose bytes
+                                // within the configured JPEG capacity to the marker search.
+                                if (frame_buffer_event->len < cam_obj->fb_size) {
                                     frame_buffer_event->len += ll_cam_memcpy(cam_obj,
                                         &frame_buffer_event->buf[frame_buffer_event->len],
                                         &cam_obj->dma_buffer[(cnt % cam_obj->dma_half_buffer_cnt) * cam_obj->dma_half_buffer_size],
                                         cam_obj->dma_half_buffer_size);
+                                    if (frame_buffer_event->len > cam_obj->fb_size) {
+                                        frame_buffer_event->len = cam_obj->fb_size;
+                                    }
                                 }
                             }
                             cnt++;
                         }
 
-                        cam_obj->frames[frame_pos].en = 0;
+                        bool frame_valid = !first_partial ||
+                            cam_verify_jpeg_soi(frame_buffer_event->buf, frame_buffer_event->len) == 0;
 
                         if (cam_obj->psram_mode) {
                             if (cam_obj->jpeg_mode) {
-                                frame_buffer_event->len = cnt * cam_obj->dma_half_buffer_size;
+                                if (ll_cam_uses_py260_direct_jpeg(cam_obj)) {
+                                    frame_buffer_event->len = cam_direct_jpeg_vsync_len(&cam_obj->frames[frame_pos]);
+                                } else {
+                                    size_t bytes = (size_t)cnt * cam_obj->dma_half_buffer_size;
+                                    frame_buffer_event->len = bytes < cam_obj->fb_size ? bytes : cam_obj->fb_size;
+                                }
                             } else {
                                 frame_buffer_event->len = cam_obj->recv_size;
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S31
@@ -418,7 +676,7 @@ static void cam_task(void *arg)
                                 }
                                 if (written < capacity) {
                                     static uint16_t warn_psram_short_cnt = 0;
-                                    cam_obj->frames[frame_pos].en = 1;
+                                    frame_valid = false;
                                     CAM_WARN_THROTTLE(warn_psram_short_cnt,
                                                       "FB-SIZE: incomplete frame (PSRAM), dropped");
                                 }
@@ -426,31 +684,21 @@ static void cam_task(void *arg)
                             }
                         } else if (!cam_obj->jpeg_mode) {
                             if (frame_buffer_event->len != cam_obj->fb_size) {
-                                cam_obj->frames[frame_pos].en = 1;
+                                frame_valid = false;
                                 ESP_CAMERA_ETS_PRINTF(DRAM_STR("cam_hal: FB-SIZE: %u != %u\r\n"), frame_buffer_event->len, (unsigned) cam_obj->fb_size);
                             }
                         }
-                        //send frame
-                        if(!cam_obj->frames[frame_pos].en && xQueueSend(cam_obj->frame_buffer_queue, (void *)&frame_buffer_event, 0) != pdTRUE) {
-                            //pop frame buffer from the queue
-                            camera_fb_t * fb2 = NULL;
-                            if(xQueueReceive(cam_obj->frame_buffer_queue, &fb2, 0) == pdTRUE) {
-                                //push the new frame to the end of the queue
-                                if (xQueueSend(cam_obj->frame_buffer_queue, (void *)&frame_buffer_event, 0) != pdTRUE) {
-                                    cam_obj->frames[frame_pos].en = 1;
-                                    ESP_CAMERA_ETS_PRINTF(DRAM_STR("cam_hal: FBQ-SND\r\n"));
-                                }
-                                //free the popped buffer
-                                cam_give(fb2);
-                            } else {
-                                //queue is full and we could not pop a frame from it
-                                cam_obj->frames[frame_pos].en = 1;
-                                ESP_CAMERA_ETS_PRINTF(DRAM_STR("cam_hal: FBQ-RCV\r\n"));
-                            }
+                        if (frame_valid) {
+                            cam_queue_frame(&cam_obj->frames[frame_pos]);
                         }
                     }
 
-                    if(!cam_start_frame(&frame_pos)){
+                    cam_finish_capture();
+                    // Finishing the PY260 transfer and publishing the frame
+                    // can consume the VSYNC blanking interval. Prepare the other
+                    // buffer now, but let the reader claim the JPEG before a
+                    // fresh VSYNC can reserve DMA again.
+                    if (!cam_start_frame(&frame_pos, !cam_obj->large_py260_jpeg)) {
                         cam_obj->state = CAM_STATE_IDLE;
                     } else {
                         cam_obj->frames[frame_pos].fb.len = 0;
@@ -464,7 +712,8 @@ static void cam_task(void *arg)
     }
 }
 
-static cam_dma_desc_t * allocate_dma_descriptors(uint32_t count, uint16_t size, uint8_t * buffer)
+static cam_dma_desc_t * allocate_dma_descriptors(uint32_t count, uint16_t size, uint8_t * buffer,
+                                                 bool circular)
 {
     cam_dma_desc_t *dma = (cam_dma_desc_t *)heap_caps_aligned_alloc(alignof(cam_dma_desc_t), count * sizeof(cam_dma_desc_t), MALLOC_CAP_DMA);
     if (dma == NULL) {
@@ -472,7 +721,8 @@ static cam_dma_desc_t * allocate_dma_descriptors(uint32_t count, uint16_t size, 
     }
 
     for (int x = 0; x < count; x++) {
-        ll_cam_dma_desc_init(&dma[x], size, buffer + size * x, &dma[(x + 1) % count]);
+        cam_dma_desc_t *next = x + 1 < count ? &dma[x + 1] : (circular ? dma : NULL);
+        ll_cam_dma_desc_init(&dma[x], size, buffer + size * x, next);
     }
     return dma;
 }
@@ -484,6 +734,14 @@ static esp_err_t cam_dma_config(const camera_config_t *config)
         return ESP_FAIL;
     }
 
+    if (cam_obj->psram_mode && cam_obj->jpeg_mode) {
+        // A finite chain covers the final partial chunk without wrapping and overwriting the SOI.
+        size_t chunk_size = cam_obj->dma_half_buffer_size;
+        size_t chunks = (cam_obj->recv_size - 1) / chunk_size + 1;
+        CAM_CHECK(chunks <= SIZE_MAX / chunk_size, "JPEG buffer too large", ESP_ERR_INVALID_SIZE);
+        cam_obj->dma_buffer_size = chunks * chunk_size;
+        cam_obj->dma_half_buffer_cnt = chunks;
+    }
     cam_obj->dma_node_cnt = (cam_obj->dma_buffer_size) / cam_obj->dma_node_buffer_size; // Number of DMA nodes
     cam_obj->frame_copy_cnt = cam_obj->recv_size / cam_obj->dma_half_buffer_size; // Number of interrupted copies, ping-pong copy
     if (cam_obj->psram_mode) {
@@ -494,24 +752,31 @@ static esp_err_t cam_dma_config(const camera_config_t *config)
              (int) cam_obj->dma_buffer_size, (int) cam_obj->dma_half_buffer_size, (int) cam_obj->dma_node_buffer_size,
              (int) cam_obj->dma_node_cnt, (int) cam_obj->frame_copy_cnt);
 
-    cam_obj->dma_buffer = NULL;
-    cam_obj->dma = NULL;
-
     cam_obj->frames = (cam_frame_t *)heap_caps_aligned_calloc(alignof(cam_frame_t), 1, cam_obj->frame_cnt * sizeof(cam_frame_t), MALLOC_CAP_DEFAULT);
     CAM_CHECK(cam_obj->frames != NULL, "frames malloc failed", ESP_FAIL);
 
-    uint8_t dma_align = 0;
+    size_t fb_align = 16;
     size_t fb_size = cam_obj->fb_size;
     if (cam_obj->psram_mode) {
-        dma_align = ll_cam_get_dma_align(cam_obj);
+        size_t dma_align = ll_cam_get_dma_align(cam_obj);
+        size_t cache_align = dcache_line_size();
+        fb_align = dma_align > cache_align ? dma_align : cache_align;
         if (cam_obj->fb_size < cam_obj->recv_size) {
             fb_size = cam_obj->recv_size;
         }
-        fb_size += cam_obj->dma_half_buffer_size;
+        fb_size = cam_obj->jpeg_mode ? cam_obj->dma_buffer_size : fb_size + cam_obj->dma_half_buffer_size;
+    } else if (cam_obj->jpeg_mode) {
+        size_t chunk_size = cam_dma_chunk_output_size();
+        size_t remainder = fb_size % chunk_size;
+        if (remainder != 0) {
+            CAM_CHECK(fb_size <= SIZE_MAX - (chunk_size - remainder), "JPEG buffer too large", ESP_ERR_INVALID_SIZE);
+            fb_size += chunk_size - remainder;
+        }
     }
 
-    /* Allocate memory for frame buffer */
-    size_t alloc_size = fb_size * sizeof(uint8_t) + dma_align;
+    /* Cache invalidation may round either end of the range out to a full line. */
+    CAM_CHECK(fb_size <= SIZE_MAX - (fb_align - 1), "Frame buffer too large", ESP_ERR_INVALID_SIZE);
+    size_t alloc_size = (fb_size + fb_align - 1) & ~(fb_align - 1);
     uint32_t _caps = MALLOC_CAP_8BIT;
     if (CAMERA_FB_IN_DRAM == config->fb_location) {
         _caps |= MALLOC_CAP_INTERNAL;
@@ -520,24 +785,18 @@ static esp_err_t cam_dma_config(const camera_config_t *config)
     }
     for (int x = 0; x < cam_obj->frame_cnt; x++) {
         cam_obj->frames[x].dma = NULL;
-        cam_obj->frames[x].fb_offset = 0;
         cam_obj->frames[x].en = 0;
         ESP_LOGI(TAG, "Allocating %d Byte frame buffer in %s", alloc_size, _caps & MALLOC_CAP_SPIRAM ? "PSRAM" : "OnBoard RAM");
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(4, 3, 0)
-        // In IDF v4.2 and earlier, memory returned by heap_caps_aligned_alloc must be freed using heap_caps_aligned_free.
-        // And heap_caps_aligned_free is deprecated on v4.3.
-        cam_obj->frames[x].fb.buf = (uint8_t *)heap_caps_aligned_alloc(16, alloc_size, _caps);
-#else
-        cam_obj->frames[x].fb.buf = (uint8_t *)heap_caps_malloc(alloc_size, _caps);
-#endif
-        CAM_CHECK(cam_obj->frames[x].fb.buf != NULL, "frame buffer malloc failed", ESP_FAIL);
+        cam_obj->frames[x].fb.buf = heap_caps_aligned_alloc(fb_align, alloc_size, _caps);
+        CAM_CHECK(cam_obj->frames[x].fb.buf != NULL, "frame buffer malloc failed", ESP_ERR_NO_MEM);
         if (cam_obj->psram_mode) {
-            //align PSRAM buffer. TODO: save the offset so proper address can be freed later
-            cam_obj->frames[x].fb_offset = dma_align - ((uint32_t)cam_obj->frames[x].fb.buf & (dma_align - 1));
-            cam_obj->frames[x].fb.buf += cam_obj->frames[x].fb_offset;
-            ESP_LOGI(TAG, "Frame[%d]: Offset: %u, Addr: 0x%08X", x, cam_obj->frames[x].fb_offset, (unsigned) cam_obj->frames[x].fb.buf);
-            cam_obj->frames[x].dma = allocate_dma_descriptors(cam_obj->dma_node_cnt, cam_obj->dma_node_buffer_size, cam_obj->frames[x].fb.buf);
-            CAM_CHECK(cam_obj->frames[x].dma != NULL, "frame dma malloc failed", ESP_FAIL);
+            ESP_LOGI(TAG, "Frame[%d]: Alignment: %u, Addr: 0x%08X", x, (unsigned)fb_align, (unsigned)cam_obj->frames[x].fb.buf);
+            cam_obj->frames[x].dma = allocate_dma_descriptors(cam_obj->dma_node_cnt, cam_obj->dma_node_buffer_size,
+                                                              cam_obj->frames[x].fb.buf, !cam_obj->jpeg_mode);
+            CAM_CHECK(cam_obj->frames[x].dma != NULL, "frame dma malloc failed", ESP_ERR_NO_MEM);
+            if (cam_obj->jpeg_mode && !cam_prepare_jpeg_frame(&cam_obj->frames[x])) {
+                return ESP_FAIL;
+            }
         }
         cam_obj->frames[x].en = 1;
     }
@@ -550,11 +809,28 @@ static esp_err_t cam_dma_config(const camera_config_t *config)
             return ESP_FAIL;
         }
 
-        cam_obj->dma = allocate_dma_descriptors(cam_obj->dma_node_cnt, cam_obj->dma_node_buffer_size, cam_obj->dma_buffer);
+        cam_obj->dma = allocate_dma_descriptors(cam_obj->dma_node_cnt, cam_obj->dma_node_buffer_size,
+                                                cam_obj->dma_buffer, true);
         CAM_CHECK(cam_obj->dma != NULL, "dma malloc failed", ESP_FAIL);
     }
 
     return ESP_OK;
+}
+
+static void cam_free_dma_buffers(void)
+{
+    free(cam_obj->dma);
+    cam_obj->dma = NULL;
+    free(cam_obj->dma_buffer);
+    cam_obj->dma_buffer = NULL;
+    if (cam_obj->frames) {
+        for (int x = 0; x < cam_obj->frame_cnt; x++) {
+            free(cam_obj->frames[x].fb.buf);
+            free(cam_obj->frames[x].dma);
+        }
+        free(cam_obj->frames);
+        cam_obj->frames = NULL;
+    }
 }
 
 esp_err_t cam_init(const camera_config_t *config)
@@ -588,7 +864,8 @@ err:
     return ESP_FAIL;
 }
 
-esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint16_t sensor_pid)
+esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint16_t sensor_pid,
+                     size_t min_jpeg_buffer_size, size_t py260_jpeg_threshold)
 {
     CAM_CHECK(NULL != config, "config pointer is invalid", ESP_ERR_INVALID_ARG);
     esp_err_t ret = ESP_OK;
@@ -602,7 +879,6 @@ esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint
 #else
     cam_obj->psram_mode = false;
 #endif
-    ESP_LOGI(TAG, "PSRAM DMA mode %s", cam_obj->psram_mode ? "enabled" : "disabled");
     cam_obj->frame_cnt = config->fb_count;
     cam_obj->width = resolution[frame_size].width;
     cam_obj->height = resolution[frame_size].height;
@@ -618,13 +894,38 @@ esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint
 #endif
         }
         cam_obj->fb_size = cam_obj->recv_size;
+        cam_obj->large_py260_jpeg = py260_jpeg_threshold &&
+            (config->jpeg_quality == 0 || cam_obj->fb_size >= py260_jpeg_threshold);
+        if (cam_obj->large_py260_jpeg && cam_obj->frame_cnt > 2) {
+            cam_obj->psram_mode = false;
+        }
+        if (ll_cam_uses_py260_direct_jpeg(cam_obj)) {
+            ESP_LOGI(TAG, "PY260 5 MP JPEG DMA directly to PSRAM with VSYNC EOF");
+        } else if (cam_obj->large_py260_jpeg) {
+            ESP_LOGI(TAG, "Staging PY260 5 MP JPEG DMA in SRAM");
+        }
     } else {
         cam_obj->recv_size = cam_obj->width * cam_obj->height * cam_obj->in_bytes_per_pixel;
         cam_obj->fb_size = cam_obj->width * cam_obj->height * cam_obj->fb_bytes_per_pixel;
     }
+    ESP_LOGI(TAG, "PSRAM DMA mode %s", cam_obj->psram_mode ? "enabled" : "disabled");
 
     ret = cam_dma_config(config);
-    CAM_CHECK_GOTO(ret == ESP_OK, "cam_dma_config failed", err);
+    while (ret == ESP_ERR_NO_MEM && min_jpeg_buffer_size > 0 && cam_obj->fb_size > min_jpeg_buffer_size) {
+        // Heap totals do not guarantee that all frame buffers fit in contiguous blocks.
+        // Release every partial allocation before trying a smaller capacity.
+        cam_free_dma_buffers();
+        size_t smaller = cam_obj->fb_size - ((cam_obj->fb_size - 1) / 4 + 1);
+        cam_obj->fb_size = smaller > min_jpeg_buffer_size ? smaller : min_jpeg_buffer_size;
+        cam_obj->recv_size = cam_obj->fb_size;
+        ESP_LOGW(TAG, "Retrying JPEG frame buffer allocation at %zu bytes per frame", cam_obj->fb_size);
+        ret = cam_dma_config(config);
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "cam_dma_config failed");
+        cam_deinit();
+        return ret;
+    }
 
     size_t queue_size = cam_obj->dma_half_buffer_cnt - 1;
     if (queue_size == 0) {
@@ -639,6 +940,16 @@ esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint
     }
     cam_obj->frame_buffer_queue = xQueueCreate(frame_buffer_queue_len, sizeof(camera_fb_t*));
     CAM_CHECK_GOTO(cam_obj->frame_buffer_queue != NULL, "frame_buffer_queue create failed", err);
+
+    if (cam_obj->large_py260_jpeg && cam_obj->frame_cnt > 1) {
+        // Keep application reads of a loaned PSRAM frame out of the DMA capture window.
+        cam_obj->capture_idle = xEventGroupCreate();
+        CAM_CHECK_GOTO(cam_obj->capture_idle != NULL, "DMA idle event group create failed", err);
+        cam_finish_capture();
+    }
+
+    cam_obj->mode_mutex = xSemaphoreCreateRecursiveMutex();
+    CAM_CHECK_GOTO(cam_obj->mode_mutex != NULL, "settings mutex create failed", err);
 
     ret = ll_cam_init_isr(cam_obj);
     CAM_CHECK_GOTO(ret == ESP_OK, "cam intr alloc failed", err);
@@ -676,24 +987,16 @@ esp_err_t cam_deinit(void)
     if (cam_obj->frame_buffer_queue) {
         vQueueDelete(cam_obj->frame_buffer_queue);
     }
+    if (cam_obj->capture_idle) {
+        vEventGroupDelete(cam_obj->capture_idle);
+    }
 
+    if (cam_obj->mode_mutex) {
+        vSemaphoreDelete(cam_obj->mode_mutex);
+    }
     ll_cam_deinit(cam_obj);
 
-    if (cam_obj->dma) {
-        free(cam_obj->dma);
-    }
-    if (cam_obj->dma_buffer) {
-        free(cam_obj->dma_buffer);
-    }
-    if (cam_obj->frames) {
-        for (int x = 0; x < cam_obj->frame_cnt; x++) {
-            free(cam_obj->frames[x].fb.buf - cam_obj->frames[x].fb_offset);
-            if (cam_obj->frames[x].dma) {
-                free(cam_obj->frames[x].dma);
-            }
-        }
-        free(cam_obj->frames);
-    }
+    cam_free_dma_buffers();
 
     free(cam_obj);
     cam_obj = NULL;
@@ -711,6 +1014,25 @@ void cam_start(void)
     ll_cam_vsync_intr_enable(cam_obj, true);
 }
 
+static BaseType_t cam_receive_frame(camera_fb_t **fb, TickType_t wait)
+{
+    if (!cam_obj->capture_idle) {
+        return xQueueReceive(cam_obj->frame_buffer_queue, fb, wait);
+    }
+
+    if (xQueuePeek(cam_obj->frame_buffer_queue, fb, wait) != pdTRUE) {
+        return pdFALSE;
+    }
+    portENTER_CRITICAL(&g_frame_queue_lock);
+    BaseType_t result = xQueueReceive(cam_obj->frame_buffer_queue, fb, 0);
+    if (result == pdTRUE && *fb) {
+        // The frame buffer is the first member of cam_frame_t.
+        ((cam_frame_t *)*fb)->loaned = true;
+    }
+    portEXIT_CRITICAL(&g_frame_queue_lock);
+    return result;
+}
+
 camera_fb_t *cam_take(TickType_t timeout)
 {
     camera_fb_t *dma_buffer = NULL;
@@ -724,17 +1046,23 @@ camera_fb_t *cam_take(TickType_t timeout)
 #endif
     /* throttle repeated NO-EOI warnings */
     static uint16_t warn_eoi_miss_cnt = 0;
+    unsigned missed_soi = 0, missed_eoi = 0, idle_timeouts = 0;
 
     for (;;)
     {
         TickType_t elapsed = xTaskGetTickCount() - start; /* TickType_t is unsigned so rollover is safe */
         if (elapsed >= timeout) {
-            ESP_LOGW(TAG, "Failed to get frame: timeout");
+            if (ll_cam_uses_py260_direct_jpeg(cam_obj)) {
+                ESP_CAMERA_ETS_PRINTF(DRAM_STR("PY260 timeout: missing SOI=%u, missing EOI=%u, DMA idle timeouts=%u\r\n"),
+                         missed_soi, missed_eoi, idle_timeouts);
+            } else {
+                ESP_LOGW(TAG, "Failed to get frame: timeout");
+            }
             return NULL;
         }
         TickType_t remaining = timeout - elapsed;
 
-        if (xQueueReceive(cam_obj->frame_buffer_queue, (void *)&dma_buffer, remaining) == pdFALSE) {
+        if (cam_receive_frame(&dma_buffer, remaining) != pdTRUE) {
             continue;
         }
 
@@ -761,13 +1089,36 @@ camera_fb_t *cam_take(TickType_t timeout)
             continue;             /* go to top of loop */
         }
 
+        if (cam_obj->capture_idle) {
+            elapsed = xTaskGetTickCount() - start;
+            remaining = elapsed < timeout ? timeout - elapsed : 0;
+            EventBits_t bits = xEventGroupWaitBits(cam_obj->capture_idle, CAM_CAPTURE_IDLE,
+                                                  pdFALSE, pdTRUE, remaining);
+            if (!(bits & CAM_CAPTURE_IDLE)) {
+                idle_timeouts++;
+                cam_give(dma_buffer);
+                continue;
+            }
+        }
+
         if (cam_obj->jpeg_mode) {
             /* find the end marker for JPEG. Data after that can be discarded */
             int offset_e = -1;
             if (cam_obj->psram_mode) {
+                // VSYNC may precede the first EOF, skipping the early SOI check.
+                if (dma_buffer->len < JPEG_SOI_MARKER_LEN) {
+                    missed_soi++;
+                    cam_give(dma_buffer);
+                    continue;
+                }
+                cam_drop_psram_cache(dma_buffer->buf, JPEG_SOI_MARKER_LEN);
+                if (cam_verify_jpeg_soi(dma_buffer->buf, JPEG_SOI_MARKER_LEN) != 0) {
+                    missed_soi++;
+                    cam_give(dma_buffer);
+                    continue;
+                }
                 /* Search forward from (JPEG_EOI_MARKER_LEN - 1) bytes before the final
-                 * DMA block. We prefer forward search to pick the earliest EOI in the
-                 * last DMA node, avoiding stale markers from a larger prior frame. */
+                 * DMA block to pick the earliest EOI in the last DMA node. */
                 size_t probe_len = eoi_probe_window(cam_obj->dma_node_buffer_size,
                                                    dma_buffer->len);
                 if (probe_len < JPEG_EOI_MARKER_LEN) {
@@ -784,9 +1135,8 @@ camera_fb_t *cam_take(TickType_t timeout)
                      * ~2.2-2.9 kB of zeros after the end marker, so it lands outside the narrow
                      * tail probe above and every frame would be discarded as NO-EOI.  Re-scan the
                      * whole frame with the same backward search the non-PSRAM path uses; the last
-                     * marker before the zero padding is the real EOI.  Safe against the stale-frame
-                     * case the probe window guards: len = cnt * dma_half_buffer_size, so all of
-                     * [0, len) was written by THIS frame's DMA - stale bytes only live beyond len. */
+                     * marker before the zero padding is the real EOI. Any bytes left
+                     * unwritten by DMA were zeroed before capture. */
                     cam_drop_psram_cache(dma_buffer->buf, dma_buffer->len);
                     offset_e = cam_verify_jpeg_eoi(dma_buffer->buf, dma_buffer->len, false);
                 }
@@ -804,7 +1154,7 @@ camera_fb_t *cam_take(TickType_t timeout)
             }
 
 skip_eoi_check:
-
+            missed_eoi++;
             CAM_WARN_THROTTLE(warn_eoi_miss_cnt,
                               "NO-EOI - JPEG end marker missing");
             cam_give(dma_buffer);
@@ -824,25 +1174,59 @@ skip_eoi_check:
     }
 }
 
+static void cam_notify_frame_returned(void)
+{
+    if (ll_cam_uses_py260_direct_jpeg(cam_obj)) {
+        // A pending VSYNC can also handle the return if the queue is full.
+        cam_event_t event = CAM_FRAME_RETURNED_EVENT;
+        xQueueSend(cam_obj->event_queue, &event, 0);
+    }
+}
+
 void cam_give(camera_fb_t *dma_buffer)
 {
-    for (int x = 0; x < cam_obj->frame_cnt; x++) {
-        if (&cam_obj->frames[x].fb == dma_buffer) {
-            cam_obj->frames[x].en = 1;
-            break;
+    // Prepare ordinary JPEG buffers while still exclusively held by the reader.
+    // The capture task can then reuse them on the very next VSYNC. Keep large
+    // PY260 clears on the capture task, outside its DMA transfer window.
+    if (cam_obj->psram_mode && cam_obj->jpeg_mode && !cam_obj->large_py260_jpeg) {
+        for (int i = 0; i < cam_obj->frame_cnt; ++i) {
+            if (&cam_obj->frames[i].fb == dma_buffer) {
+                cam_prepare_jpeg_frame(&cam_obj->frames[i]);
+                break;
+            }
         }
+    }
+    portENTER_CRITICAL(&g_frame_queue_lock);
+    bool released = cam_release_frame(dma_buffer);
+    portEXIT_CRITICAL(&g_frame_queue_lock);
+    if (released) {
+        cam_notify_frame_returned();
     }
 }
 
 void cam_give_all(void) {
+    portENTER_CRITICAL(&g_frame_queue_lock);
+    xQueueReset(cam_obj->frame_buffer_queue);
     for (int x = 0; x < cam_obj->frame_cnt; x++) {
+        cam_obj->frames[x].loaned = false;
         cam_obj->frames[x].en = 1;
     }
+    portEXIT_CRITICAL(&g_frame_queue_lock);
+    cam_notify_frame_returned();
 }
 
 bool cam_get_available_frames(void)
 {
+    if (cam_obj->capture_idle &&
+        !(xEventGroupGetBits(cam_obj->capture_idle) & CAM_CAPTURE_IDLE)) {
+        return false;
+    }
     return 0 < uxQueueMessagesWaiting(cam_obj->frame_buffer_queue);
+}
+
+size_t cam_get_fb_size(void)
+{
+    return cam_obj ? cam_obj->fb_size : 0;
 }
 
 void cam_set_psram_mode(bool enable)

@@ -339,12 +339,12 @@ static int init_status(sensor_t *sensor)
 static int set_dummy(sensor_t *sensor, int val)
 {
     ESP_LOGW(TAG, "dummy Unsupported");
-    return -1;
+    return SENSOR_ERR_UNSUPPORTED;
 }
 static int set_gainceiling_dummy(sensor_t *sensor, gainceiling_t val)
 {
     ESP_LOGW(TAG, "gainceiling Unsupported");
-    return -1;
+    return SENSOR_ERR_UNSUPPORTED;
 }
 
 int esp32_camera_bf20a6_detect(int slv_addr, sensor_id_t *id)

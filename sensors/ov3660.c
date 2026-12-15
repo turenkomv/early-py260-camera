@@ -37,7 +37,8 @@ static int read_reg(uint8_t slv_addr, const uint16_t reg){
 }
 
 static int check_reg_mask(uint8_t slv_addr, uint16_t reg, uint8_t mask){
-    return (read_reg(slv_addr, reg) & mask) == mask;
+    int data = read_reg(slv_addr, reg);
+    return data >= 0 && (data & mask) == mask;
 }
 
 static int read_reg16(uint8_t slv_addr, const uint16_t reg){
@@ -999,8 +1000,11 @@ static int init_status(sensor_t *sensor)
 int esp32_camera_ov3660_detect(int slv_addr, sensor_id_t *id)
 {
     if (OV3660_SCCB_ADDR == slv_addr) {
-        uint8_t h = SCCB_Read16(slv_addr, 0x300A);
-        uint8_t l = SCCB_Read16(slv_addr, 0x300B);
+        int h = SCCB_Read16(slv_addr, 0x300A);
+        int l = SCCB_Read16(slv_addr, 0x300B);
+        if (h < 0 || l < 0) {
+            return 0;
+        }
         uint16_t PID = (h<<8) | l;
         if (OV3660_PID == PID) {
             id->PID = PID;

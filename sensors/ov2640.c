@@ -456,12 +456,12 @@ static int set_wpc_dsp(sensor_t *sensor, int enable)
 //unsupported
 static int set_sharpness(sensor_t *sensor, int level)
 {
-   return -1;
+   return SENSOR_ERR_UNSUPPORTED;
 }
 
 static int set_denoise(sensor_t *sensor, int level)
 {
-   return -1;
+   return SENSOR_ERR_UNSUPPORTED;
 }
 
 static int get_reg(sensor_t *sensor, int reg, int mask)

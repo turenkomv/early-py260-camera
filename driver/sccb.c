@@ -147,35 +147,58 @@ int SCCB_Write(uint8_t slv_addr, uint8_t reg, uint8_t data)
     return ret == ESP_OK ? 0 : -1;
 }
 
-uint8_t SCCB_Read16(uint8_t slv_addr, uint16_t reg)
+int SCCB_Read16(uint8_t slv_addr, uint16_t reg)
+{
+    int data = SCCB_Read16_With_Status(slv_addr, reg, 1000);
+    if (data < 0) {
+        ESP_LOGE(TAG, "SCCB_Read16 failed addr:0x%02x, reg:0x%04x", slv_addr, reg);
+    }
+    return data;
+}
+
+int SCCB_Read16_With_Status(uint8_t slv_addr, uint16_t reg, uint32_t timeout_ms)
 {
     uint8_t data=0;
     esp_err_t ret = ESP_FAIL;
     uint16_t reg_htons = LITTLETOBIG(reg);
     uint8_t *reg_u8 = (uint8_t *)&reg_htons;
+    TickType_t timeout = pdMS_TO_TICKS(timeout_ms);
+    TickType_t start = xTaskGetTickCount();
     i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+    if (!cmd) {
+        return -1;
+    }
     i2c_master_start(cmd);
     i2c_master_write_byte(cmd, ( slv_addr << 1 ) | WRITE_BIT, ACK_CHECK_EN);
     i2c_master_write_byte(cmd, reg_u8[0], ACK_CHECK_EN);
     i2c_master_write_byte(cmd, reg_u8[1], ACK_CHECK_EN);
     i2c_master_stop(cmd);
-    ret = i2c_master_cmd_begin(sccb_i2c_port, cmd, 1000 / portTICK_RATE_MS);
+    ret = i2c_master_cmd_begin(sccb_i2c_port, cmd, timeout);
     i2c_cmd_link_delete(cmd);
-    if(ret != ESP_OK) return -1;
+    TickType_t elapsed = xTaskGetTickCount() - start;
+    if (ret != ESP_OK || elapsed >= timeout) {
+        return -1;
+    }
+
     cmd = i2c_cmd_link_create();
+    if (!cmd) {
+        return -1;
+    }
     i2c_master_start(cmd);
     i2c_master_write_byte(cmd, ( slv_addr << 1 ) | READ_BIT, ACK_CHECK_EN);
     i2c_master_read_byte(cmd, &data, NACK_VAL);
     i2c_master_stop(cmd);
-    ret = i2c_master_cmd_begin(sccb_i2c_port, cmd, 1000 / portTICK_RATE_MS);
+    ret = i2c_master_cmd_begin(sccb_i2c_port, cmd, timeout - elapsed);
     i2c_cmd_link_delete(cmd);
-    if(ret != ESP_OK) {
-        ESP_LOGE(TAG, "W [%04x]=%02x fail\n", reg, data);
-    }
-    return data;
+    return ret == ESP_OK ? data : -1;
 }
 
 int SCCB_Write16(uint8_t slv_addr, uint16_t reg, uint8_t data)
+{
+    return SCCB_Write16_With_Timeout(slv_addr, reg, data, 1000);
+}
+
+int SCCB_Write16_With_Timeout(uint8_t slv_addr, uint16_t reg, uint8_t data, uint32_t timeout_ms)
 {
     static uint16_t i = 0;
     esp_err_t ret = ESP_FAIL;
@@ -188,7 +211,7 @@ int SCCB_Write16(uint8_t slv_addr, uint16_t reg, uint8_t data)
     i2c_master_write_byte(cmd, reg_u8[1], ACK_CHECK_EN);
     i2c_master_write_byte(cmd, data, ACK_CHECK_EN);
     i2c_master_stop(cmd);
-    ret = i2c_master_cmd_begin(sccb_i2c_port, cmd, 1000 / portTICK_RATE_MS);
+    ret = i2c_master_cmd_begin(sccb_i2c_port, cmd, pdMS_TO_TICKS(timeout_ms));
     i2c_cmd_link_delete(cmd);
     if(ret != ESP_OK) {
         ESP_LOGE(TAG, "W [%04x]=%02x %d fail\n", reg, data, i++);

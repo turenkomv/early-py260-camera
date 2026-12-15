@@ -390,8 +390,8 @@ static int init_status(sensor_t *sensor)
     return 0;
 }
 
-static int set_dummy(sensor_t *sensor, int val){ return -1; }
-static int set_gainceiling_dummy(sensor_t *sensor, gainceiling_t val){ return -1; }
+static int set_dummy(sensor_t *sensor, int val){ return SENSOR_ERR_UNSUPPORTED; }
+static int set_gainceiling_dummy(sensor_t *sensor, gainceiling_t val){ return SENSOR_ERR_UNSUPPORTED; }
 
 int esp32_camera_ov7670_detect(int slv_addr, sensor_id_t *id)
 {

@@ -18,7 +18,9 @@
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_timer.h"
 #include "sccb.h"
+#include "cam_hal.h"
 #include "mega_ccm.h"
 #include "mega_ccm_regs.h"
 #include "mega_ccm_settings.h"
@@ -32,19 +34,10 @@ static const char *TAG = "mega_ccm";
 
 #define H8(v) ((v)>>8)
 #define L8(v) ((v)&0xff)
-
-//#define REG_DEBUG_ON
-
-
-static int read_reg(uint8_t slv_addr, const uint16_t reg){
-    int ret = SCCB_Read16(slv_addr, reg);
-#ifdef REG_DEBUG_ON
-    if (ret < 0) {
-        ESP_LOGE(TAG, "READ REG 0x%04x FAILED: %d", reg, ret);
-    }
-#endif
-    return ret;
-}
+#define PY260_SCCB_TIMEOUT_MS 100
+#define PY260_MODE_TIMEOUT_MS 2500
+#define PY260_MODE_POLL_MS 100
+#define PY260_JPEG_SETTLE_MS 500
 
 static int write_reg(uint8_t slv_addr, const uint16_t reg, uint8_t value){
     int ret = 0;
@@ -52,22 +45,95 @@ static int write_reg(uint8_t slv_addr, const uint16_t reg, uint8_t value){
     return ret;
 }
 
+static int read_revision(uint8_t slv_addr)
+{
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        int revision = SCCB_Read16_With_Status(slv_addr, SYSTEM_CLK_DIV_REG, PY260_SCCB_TIMEOUT_MS);
+        if (revision >= 0) {
+            return revision;
+        }
+        if (attempt < 2) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+    ESP_LOGE(TAG, "Could not read the PY260 revision");
+    return -1;
+}
+
+static int mode_time_left_ms(int64_t deadline)
+{
+    int64_t remaining = deadline - esp_timer_get_time();
+    return remaining > 0 ? remaining / 1000 : 0;
+}
+
+static int write_verified(uint8_t slv_addr, uint16_t reg, uint8_t value, int64_t deadline)
+{
+    int bus_errors = 0;
+    bool retry_read = false;
+    for (int attempt = 0; attempt < 20 && bus_errors < 3; ++attempt) {
+        int remaining = mode_time_left_ms(deadline);
+        if (remaining <= PY260_MODE_POLL_MS) {
+            break;
+        }
+        if (!retry_read && SCCB_Write16_With_Timeout(slv_addr, reg, value, PY260_SCCB_TIMEOUT_MS) != 0) {
+            ++bus_errors;
+        } else {
+            // A failed readback does not mean that the write failed. Avoid
+            // restarting the sensor's mode transition on every read error.
+            if (mode_time_left_ms(deadline) <= PY260_MODE_POLL_MS) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(PY260_MODE_POLL_MS));
+            remaining = mode_time_left_ms(deadline);
+            if (remaining == 0) {
+                break;
+            }
+            int timeout = remaining < PY260_SCCB_TIMEOUT_MS ? remaining : PY260_SCCB_TIMEOUT_MS;
+            int actual = SCCB_Read16_With_Status(slv_addr, reg, timeout);
+            if (actual == value) {
+                return 0;
+            }
+            retry_read = actual < 0;
+            bus_errors = actual < 0 ? bus_errors + 1 : 0;
+        }
+    }
+    ESP_LOGE(TAG, "Sensor did not apply register 0x%04x = 0x%02x", reg, value);
+    return -1;
+}
 
 static int reset(sensor_t *sensor)
 {
     int ret;
-    ret = write_reg(sensor->slv_addr, CAMERA_RST_REG, 0x00);
-    ret += write_reg(sensor->slv_addr, CAMERA_RST_REG, 0x01);
+    if (sensor->id.VER == MEGA_CCM_EARLY_REVISION) {
+        ret = SCCB_Write16_With_Timeout(sensor->slv_addr, CAMERA_RST_REG, 0x00, PY260_SCCB_TIMEOUT_MS);
+        if (ret != 0) {
+            return ret;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+        ret = SCCB_Write16_With_Timeout(sensor->slv_addr, CAMERA_RST_REG, 0x01, PY260_SCCB_TIMEOUT_MS);
+    } else {
+        ret = write_reg(sensor->slv_addr, CAMERA_RST_REG, 0x00);
+        ret += write_reg(sensor->slv_addr, CAMERA_RST_REG, 0x01);
+    }
     vTaskDelay(1000 / portTICK_PERIOD_MS);
     return ret;
 }
 
-static int set_pixformat(sensor_t *sensor, pixformat_t pixformat)
+static int set_pixformat_until(sensor_t *sensor, pixformat_t pixformat, int64_t deadline)
 {
     int ret = 0;
     switch (pixformat) {
     case PIXFORMAT_JPEG:
-        ret = write_reg(sensor->slv_addr, PIXEL_FMT_REG, 0x01);
+        if (sensor->id.VER == MEGA_CCM_EARLY_REVISION) {
+            // JPEG output must settle before the early firmware accepts a resolution.
+            ret = write_verified(sensor->slv_addr, PIXEL_FMT_REG, 0x01,
+                                 deadline - PY260_JPEG_SETTLE_MS * 1000);
+            if (ret == 0) {
+                vTaskDelay(pdMS_TO_TICKS(PY260_JPEG_SETTLE_MS));
+            }
+        } else {
+            ret = write_reg(sensor->slv_addr, PIXEL_FMT_REG, 0x01);
+        }
         break;
     case PIXFORMAT_RGB565:
         ret = write_reg(sensor->slv_addr, PIXEL_FMT_REG, 0x02);
@@ -88,72 +154,97 @@ static int set_pixformat(sensor_t *sensor, pixformat_t pixformat)
     return ret;
 }
 
-static int set_framesize(sensor_t *sensor, framesize_t framesize)
+static int set_pixformat(sensor_t *sensor, pixformat_t pixformat)
 {
-    ESP_LOGI(TAG, "set_framesize");
-    int ret = 0;
-    if (framesize > FRAMESIZE_5MP) {
-        ESP_LOGW(TAG, "Invalid framesize: %u", framesize);
-        framesize = FRAMESIZE_5MP;
+    cam_begin_mode_change();
+    int ret = set_pixformat_until(sensor, pixformat, esp_timer_get_time() + PY260_MODE_TIMEOUT_MS * 1000);
+    cam_end_mode_change();
+    return ret;
+}
+
+static const uint8_t modes[] = {
+    [FRAMESIZE_QVGA] = 0x01,
+    [FRAMESIZE_VGA] = 0x02,
+    [FRAMESIZE_HD] = 0x03,
+    [FRAMESIZE_UXGA] = 0x04,
+    [FRAMESIZE_FHD] = 0x05,
+    [FRAMESIZE_5MP] = 0x06,
+    [FRAMESIZE_96X96] = 0x07,
+    [FRAMESIZE_128X128] = 0x08,
+    [FRAMESIZE_320X320] = 0x09,
+};
+
+bool esp32_camera_mega_ccm_supports_size(framesize_t framesize)
+{
+    return (unsigned)framesize < sizeof(modes) && modes[framesize] != 0;
+}
+
+static int set_framesize_until(sensor_t *sensor, framesize_t framesize, int64_t deadline)
+{
+    if (!esp32_camera_mega_ccm_supports_size(framesize)) {
+        ESP_LOGW(TAG, "unsupported framesize");
+        return -1;
     }
-    sensor->status.framesize = framesize;
     uint16_t w = resolution[framesize].width;
     uint16_t h = resolution[framesize].height;
-    switch (framesize){
-        case FRAMESIZE_QVGA:
-             ret = write_reg(sensor->slv_addr, RESOLUTION_REG, 0x01); //320x240
-             ret += write_reg(sensor->slv_addr, SYSTEM_CLK_DIV_REG, 0x02); // set system clk 
-             ret += write_reg(sensor->slv_addr, SYSTEM_PLL_DIV_REG, 0x01); // set system pll
-        break;
-        case FRAMESIZE_VGA:
-             ret = write_reg(sensor->slv_addr, RESOLUTION_REG, 0x02); //640x480
-             ret += write_reg(sensor->slv_addr, SYSTEM_CLK_DIV_REG, 0x02); // set system clk 
-             ret += write_reg(sensor->slv_addr, SYSTEM_PLL_DIV_REG, 0x01); // set system pll
-        break;
-        case FRAMESIZE_HD:
-            ret = write_reg(sensor->slv_addr, RESOLUTION_REG, 0x03); //1280x720
-            ret += write_reg(sensor->slv_addr, SYSTEM_CLK_DIV_REG, 0x02); // set system clk 
-            ret += write_reg(sensor->slv_addr, SYSTEM_PLL_DIV_REG, 0x01); // set system pll
-        break;
-        case FRAMESIZE_UXGA:
-            ret = write_reg(sensor->slv_addr, RESOLUTION_REG, 0x04); //1600x1200
-            ret += write_reg(sensor->slv_addr, SYSTEM_CLK_DIV_REG, 0x02); // set system clk 
-             ret += write_reg(sensor->slv_addr, SYSTEM_PLL_DIV_REG, 0x01); // set system pll
-        break;
-        case FRAMESIZE_FHD:
-            ret = write_reg(sensor->slv_addr, RESOLUTION_REG, 0x05); //1920x1080
-            ret += write_reg(sensor->slv_addr, SYSTEM_CLK_DIV_REG, 0x02); // set system clk 
-            ret += write_reg(sensor->slv_addr, SYSTEM_PLL_DIV_REG, 0x01); // set system pll
-        break;
-        case FRAMESIZE_5MP:
-            ret = write_reg(sensor->slv_addr, RESOLUTION_REG, 0x06); //2592x1944
-        break;
-        case FRAMESIZE_96X96:
-            ret = write_reg(sensor->slv_addr, RESOLUTION_REG, 0x07); //96x96
-        break;
-        case FRAMESIZE_128X128:
-            ret = write_reg(sensor->slv_addr, RESOLUTION_REG, 0x08); //128x128
-        break;
-        case FRAMESIZE_320X320:
-            ret = write_reg(sensor->slv_addr, RESOLUTION_REG, 0x09); //320x320
-        break;
-         default:
-        ESP_LOGW(TAG, "unsupported framesize");
-        ret = -1;
-        break;
+    uint8_t mode = modes[framesize];
+    int ret;
+    if (sensor->id.VER == MEGA_CCM_EARLY_REVISION && sensor->pixformat == PIXFORMAT_JPEG) {
+        // Keep the early sensor's clock configuration when changing JPEG modes.
+        ret = write_verified(sensor->slv_addr, RESOLUTION_REG, mode, deadline);
+    } else {
+        ret = write_reg(sensor->slv_addr, RESOLUTION_REG, mode);
+        if (mode <= 0x05) {
+            ret += write_reg(sensor->slv_addr, SYSTEM_CLK_DIV_REG, 0x02);
+            ret += write_reg(sensor->slv_addr, SYSTEM_PLL_DIV_REG, 0x01);
+        }
     }
     if (ret == 0) {
+        sensor->status.framesize = framesize;
         ESP_LOGD(TAG, "Set framesize to: %ux%u", w, h);
     }
     return ret;
 }
 
+static int set_framesize(sensor_t *sensor, framesize_t framesize)
+{
+    if (!esp32_camera_mega_ccm_supports_size(framesize)) {
+        return -1;
+    }
+    cam_begin_mode_change();
+    int ret = -1;
+    if (sensor->id.VER == MEGA_CCM_EARLY_REVISION && sensor->pixformat == PIXFORMAT_JPEG &&
+        !esp32_camera_mega_ccm_fits_capture(framesize, sensor->status.quality)) {
+        ESP_LOGW(TAG, "Reconfigure the camera before changing PY260 frame size");
+    } else {
+        ret = esp32_camera_mega_ccm_change_mode(sensor, framesize, false);
+    }
+    cam_end_mode_change();
+    return ret;
+}
+
+int esp32_camera_mega_ccm_configure_early_jpeg(sensor_t *sensor, framesize_t framesize)
+{
+    // Both register sequences, including the settling delay, share the same deadline.
+    int64_t deadline = esp_timer_get_time() + PY260_MODE_TIMEOUT_MS * 1000;
+    int ret = set_pixformat_until(sensor, PIXFORMAT_JPEG, deadline);
+    return ret == 0 ? set_framesize_until(sensor, framesize, deadline) : ret;
+}
+
+int esp32_camera_mega_ccm_apply_mode(sensor_t *sensor, framesize_t size, bool configure_jpeg)
+{
+    if (configure_jpeg) {
+        return esp32_camera_mega_ccm_configure_early_jpeg(sensor, size);
+    }
+    return set_framesize_until(sensor, size, esp_timer_get_time() + PY260_MODE_TIMEOUT_MS * 1000);
+}
+
 static int set_hmirror(sensor_t *sensor, int enable)
 {
     int ret = 0;
-    sensor->status.hmirror = enable;
-    ret = write_reg(sensor->slv_addr, IMAGE_MIRROR_REG, enable); 
+    ret = write_reg(sensor->slv_addr, IMAGE_MIRROR_REG, enable);
     if (ret == 0) {
+        sensor->status.hmirror = enable;
         ESP_LOGD(TAG, "Set h-mirror to: %d", enable);
     }
     return ret;
@@ -162,21 +253,37 @@ static int set_hmirror(sensor_t *sensor, int enable)
 static int set_vflip(sensor_t *sensor, int enable)
 {
     int ret = 0;
-    sensor->status.vflip = enable;
-    ret = write_reg(sensor->slv_addr, IMAGE_FLIP_REG, enable); 
+    ret = write_reg(sensor->slv_addr, IMAGE_FLIP_REG, enable);
     if (ret == 0) {
+        sensor->status.vflip = enable;
         ESP_LOGD(TAG, "Set v-flip to: %d", enable);
     }
     return ret;
 }
 static int set_quality(sensor_t *sensor, int qs)
 {
-    int ret = 0;
-    ret = write_reg(sensor->slv_addr, IMAGE_QUALITY_REG, qs);
+    cam_begin_mode_change();
+    const int requested_quality = qs;
+    bool early_jpeg = sensor->id.VER == MEGA_CCM_EARLY_REVISION && sensor->pixformat == PIXFORMAT_JPEG;
+    if (early_jpeg) {
+        if (!esp32_camera_mega_ccm_fits_capture(sensor->status.framesize, qs)) {
+            ESP_LOGW(TAG, "Invalid or incompatible PY260 JPEG quality");
+            cam_end_mode_change();
+            return -1;
+        }
+        qs = esp32_camera_mega_ccm_quality_mode(qs);
+    }
+    int ret = early_jpeg
+        ? SCCB_Write16_With_Timeout(sensor->slv_addr, IMAGE_QUALITY_REG, qs, PY260_SCCB_TIMEOUT_MS)
+        : write_reg(sensor->slv_addr, IMAGE_QUALITY_REG, qs);
+    if (early_jpeg) {
+        cam_set_quality_confirmed(ret == 0);
+    }
     if (ret == 0) {
-        sensor->status.quality = qs;
+        sensor->status.quality = requested_quality;
         ESP_LOGD(TAG, "Set quality to: %d", qs);
     }
+    cam_end_mode_change();
     return ret;
 }
 
@@ -234,7 +341,7 @@ static int set_agc_mode (sensor_t *sensor, int enable)
     ret = write_reg(sensor->slv_addr, AGC_MODE_REG, enable);
     if (ret == 0) {
         ESP_LOGD(TAG, "Set agc mode to: %d", enable);
-        sensor->status.aec = enable;
+        sensor->status.aec2 = enable;
     }
     return ret;
 }
@@ -282,6 +389,7 @@ static int analog_gain (sensor_t *sensor, int val)
      int ret = 0;
     ret = write_reg(sensor->slv_addr, MANUAL_AGC_REG, val);
     if (ret == 0) {
+        sensor->status.agc_gain = val;
         ESP_LOGD(TAG, "Set analog gain to: %d", val);
     }
     return ret;
@@ -294,8 +402,12 @@ static int exposure_line (sensor_t *sensor, int val)
 
      int ret = 0;
     ret = write_reg(sensor->slv_addr, MANUAL_EXP_H_REG, val>>8);
-    ret += write_reg(sensor->slv_addr, MANUAL_EXP_L_REG, val>>8);
+    if (ret != 0) {
+        return ret;
+    }
+    ret = write_reg(sensor->slv_addr, MANUAL_EXP_L_REG, val & 0xff);
     if (ret == 0) {
+        sensor->status.aec_value = val;
         ESP_LOGD(TAG, "Set exposure_line to: %d", val);
     }
     return ret;
@@ -323,7 +435,6 @@ static int init_status(sensor_t *sensor)
     sensor->status.wpc = 0;
     sensor->status.raw_gma = 0;
     sensor->status.lenc = 0;
-    sensor->status.quality = 0;
     sensor->status.special_effect = 0;
     sensor->status.wb_mode = 0;
     sensor->status.awb_gain = 0;
@@ -336,22 +447,30 @@ static int init_status(sensor_t *sensor)
 static int set_dummy(sensor_t *sensor, int val)
 {
     ESP_LOGW(TAG, "Unsupported");
-    return -1;
+    return SENSOR_ERR_UNSUPPORTED;
 }
 static int set_gainceiling_dummy(sensor_t *sensor, gainceiling_t val)
 {
     ESP_LOGW(TAG, "Unsupported");
-    return -1;
+    return SENSOR_ERR_UNSUPPORTED;
 }
 
 int esp32_camera_mega_ccm_detect(int slv_addr, sensor_id_t *id)
 {
     if (MEGA_CCM_SCCB_ADDR == slv_addr) {
-        uint8_t h = read_reg(slv_addr, SENSOR_ID_HIGH);
-        uint8_t l = read_reg(slv_addr, SENSOR_ID_LOW);
+        int h = SCCB_Read16_With_Status(slv_addr, SENSOR_ID_HIGH, PY260_SCCB_TIMEOUT_MS);
+        int l = SCCB_Read16_With_Status(slv_addr, SENSOR_ID_LOW, PY260_SCCB_TIMEOUT_MS);
+        if (h < 0 || l < 0) {
+            return 0;
+        }
         uint16_t PID = (h<<8) | l;
         if (MEGA_CCM_PID == PID) {
+            int revision = read_revision(slv_addr);
+            if (revision < 0) {
+                return revision;
+            }
             id->PID = PID;
+            id->VER = revision;
             return PID;
         } else {
             ESP_LOGI(TAG, "Mismatch PID=0x%x", PID);
